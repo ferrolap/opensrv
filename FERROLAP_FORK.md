@@ -35,8 +35,8 @@ Modified files: `mysql/src/lib.rs`, `mysql/src/commands.rs`, `mysql/src/resultse
 4. Greeting capabilities (Ferrolap M5 P6 / architect Q5): the server greeting
    also advertises `CLIENT_TRANSACTIONS`, `CLIENT_MULTI_RESULTS`, and
    `CLIENT_MULTI_STATEMENTS`. `CLIENT_DEPRECATE_EOF` stays set; `CLIENT_SSL`
-   is still off when TLS is not configured. The default collation is unchanged
-   (still 33).
+   is still off when TLS is not configured. The default greeting collation is
+   45 (utf8mb4_general_ci).
    `QueryResultWriter::client_capabilities()` exposes the flags the client
    declared, so the shim can reject a multi-statement `COM_QUERY` when the
    client did not set `CLIENT_MULTI_STATEMENTS`.

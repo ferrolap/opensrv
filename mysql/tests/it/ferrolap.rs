@@ -398,6 +398,10 @@ async fn greeting_advertises_transaction_and_multi_statement_capabilities() {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (_seq, payload) = read_packet(&mut stream).await;
     let caps = greeting_capabilities(&payload);
+    let version_end = payload[1..].iter().position(|&b| b == 0).expect("version");
+    // after version NUL: connection id (4), scramble #1 (8), filler (1), cap low (2), charset
+    let charset_at = 1 + version_end + 1 + 4 + 8 + 1 + 2;
+    assert_eq!(payload[charset_at], 45);
     assert_ne!(caps & CLIENT_TRANSACTIONS, 0);
     assert_ne!(caps & CLIENT_MULTI_RESULTS, 0);
     assert_ne!(caps & CLIENT_MULTI_STATEMENTS, 0);

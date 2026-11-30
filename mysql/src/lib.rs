@@ -422,7 +422,7 @@ where
 
         writer.write_all(&server_capabilities_vec[..2])?; // The lower 2 bytes of the Capabilities Flags, 0x42
                                                           // self.writer.write_all(&[0x00, 0x42])?;
-        writer.write_all(&[0x21])?; // UTF8_GENERAL_CI
+        writer.write_all(&[myc::constants::UTF8MB4_GENERAL_CI as u8])?; // utf8mb4_general_ci
         writer.write_all(&[0x00, 0x00])?; // status_flags
         writer.write_all(&server_capabilities_vec[2..4])?; // The upper 2 bytes of the Capabilities Flags
 
