@@ -61,5 +61,17 @@ Modified files: `mysql/src/lib.rs`, `mysql/src/commands.rs`, `mysql/src/resultse
    failures are returned to the shim as before. With `on_disconnect: None`
    behaviour is unchanged.
 
+6. **Column charset and decimals on the wire.** `Column` now has `charset: u16`
+   and `decimals: u8` fields that are written into each COLUMN_DEFINITION41
+   packet. A `charset` of `0` selects the default for the column type and
+   flags: `utf8mb4_general_ci` (45) for character types (`STRING`,
+   `VAR_STRING`, `VARCHAR`, `ENUM`, `SET`, `JSON`) that are not flagged
+   binary or blob, and `binary` (63) otherwise. A non-zero `charset` is
+   written as-is. `decimals` is written as given (default `0`); callers
+   should set `31` for `FLOAT`/`DOUBLE`, the type's scale for `DECIMAL`,
+   and `6` for `DATETIME`.
+
 Tests for these changes: `mysql/tests/it/ferrolap.rs`
-(`cargo test -p opensrv-mysql --test it ferrolap`).
+(`cargo test -p opensrv-mysql --test it ferrolap`). Unit tests in
+`mysql/src/writers.rs` also parse COLUMN_DEFINITION41 packets and assert
+charset and decimals.

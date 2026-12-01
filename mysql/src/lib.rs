@@ -78,6 +78,32 @@ pub struct Column {
     ///
     /// Of particular interest are `ColumnFlags::UNSIGNED_FLAG` and `ColumnFlags::NOT_NULL_FLAG`.
     pub colflags: ColumnFlags,
+    /// Character set / collation ID written in COLUMN_DEFINITION41.
+    ///
+    /// `0` means "use the default for this column type and flags":
+    /// `utf8mb4_general_ci` (45) for character types (`STRING`, `VAR_STRING`,
+    /// `VARCHAR`, `ENUM`, `SET`, `JSON`) that are not flagged binary or blob,
+    /// and `binary` (63) otherwise. A non-zero value is written as-is.
+    pub charset: u16,
+    /// Decimals field written in COLUMN_DEFINITION41.
+    ///
+    /// Callers should set `31` for `FLOAT`/`DOUBLE`, the type's scale for
+    /// `DECIMAL`, `6` for `DATETIME`, and `0` for other types. Defaults to `0`.
+    pub decimals: u8,
+}
+
+impl Default for Column {
+    fn default() -> Self {
+        Self {
+            table: String::new(),
+            column: String::new(),
+            collen: 0,
+            coltype: ColumnType::MYSQL_TYPE_NULL,
+            colflags: ColumnFlags::empty(),
+            charset: 0,
+            decimals: 0,
+        }
+    }
 }
 
 /// QueryStatusInfo represents the status of a query.
@@ -760,6 +786,7 @@ where
                                     collen: 0,
                                     coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
                                     colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
+                                    ..Default::default()
                                 }];
 
                                 match var {

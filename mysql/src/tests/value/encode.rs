@@ -108,6 +108,7 @@ mod roundtrip_bin {
                     collen: 0,
                     coltype: $ct,
                     colflags: ColumnFlags::empty(),
+                    ..Default::default()
                 };
 
                 if !$sig {

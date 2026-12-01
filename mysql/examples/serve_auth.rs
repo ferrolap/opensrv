@@ -66,6 +66,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for Backend {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
             colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
+            ..Default::default()
         }];
 
         let mut w = results.start(cols).await?;

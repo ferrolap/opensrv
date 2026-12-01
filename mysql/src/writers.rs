@@ -24,7 +24,11 @@ use tokio::io::AsyncWrite;
 const BIN_GENERAL_CI: u16 = 0x3f;
 
 fn column_charset(column: &Column) -> u16 {
-    use crate::myc::constants::UTF8_GENERAL_CI;
+    use crate::myc::constants::UTF8MB4_GENERAL_CI;
+
+    if column.charset != 0 {
+        return column.charset;
+    }
 
     if column
         .colflags
@@ -50,7 +54,7 @@ fn column_charset(column: &Column) -> u16 {
             | ColumnType::MYSQL_TYPE_SET
             | ColumnType::MYSQL_TYPE_JSON
     ) {
-        UTF8_GENERAL_CI
+        UTF8MB4_GENERAL_CI
     } else {
         BIN_GENERAL_CI
     }
@@ -190,7 +194,7 @@ where
         w.write_u32::<LittleEndian>(column_length)?;
         w.write_u8(c.coltype as u8)?;
         w.write_u16::<LittleEndian>(c.colflags.bits())?;
-        w.write_all(&[0x00])?; // decimals
+        w.write_u8(c.decimals)?;
         w.write_all(&[0x00, 0x00])?; // unused
 
         if is_com_field_list {
@@ -226,9 +230,12 @@ where
 mod tests {
     use super::*;
     use crate::{Column, ColumnFlags, ColumnType};
-    use mysql_common::constants::CapabilityFlags;
+    use mysql_common::constants::{CapabilityFlags, UTF8MB4_GENERAL_CI};
     use mysql_common::io::ParseBuf;
-    use mysql_common::packets::{OkPacket, OkPacketDeserializer, ResultSetTerminator};
+    use mysql_common::packets::{
+        Column as WireColumn, OkPacket, OkPacketDeserializer, ResultSetTerminator,
+    };
+    use mysql_common::proto::MyDeserialize;
     use tokio::io::AsyncReadExt;
 
     fn parse_lenenc_int(buf: &[u8]) -> (u64, usize) {
@@ -312,8 +319,8 @@ mod tests {
     }
 
     #[test]
-    fn column_charset_defaults_to_utf8() {
-        use crate::myc::constants::UTF8_GENERAL_CI;
+    fn column_charset_defaults_to_utf8mb4() {
+        use crate::myc::constants::UTF8MB4_GENERAL_CI;
 
         let column = Column {
             table: "t".into(),
@@ -321,9 +328,26 @@ mod tests {
             collen: 0,
             coltype: ColumnType::MYSQL_TYPE_VAR_STRING,
             colflags: ColumnFlags::empty(),
+            charset: 0,
+            decimals: 0,
         };
 
-        assert_eq!(column_charset(&column), UTF8_GENERAL_CI);
+        assert_eq!(column_charset(&column), UTF8MB4_GENERAL_CI);
+    }
+
+    #[test]
+    fn column_charset_uses_explicit_value() {
+        let column = Column {
+            table: "t".into(),
+            column: "c".into(),
+            collen: 0,
+            coltype: ColumnType::MYSQL_TYPE_VAR_STRING,
+            colflags: ColumnFlags::empty(),
+            charset: 33,
+            decimals: 0,
+        };
+
+        assert_eq!(column_charset(&column), 33);
     }
 
     #[test]
@@ -334,6 +358,7 @@ mod tests {
             collen: 0,
             coltype: ColumnType::MYSQL_TYPE_LONG,
             colflags: ColumnFlags::empty(),
+            ..Default::default()
         };
 
         assert_eq!(column_charset(&column), BIN_GENERAL_CI);
@@ -347,6 +372,7 @@ mod tests {
             collen: 0,
             coltype: ColumnType::MYSQL_TYPE_STRING,
             colflags: ColumnFlags::BINARY_FLAG,
+            ..Default::default()
         };
 
         assert_eq!(column_charset(&column), BIN_GENERAL_CI);
@@ -360,6 +386,7 @@ mod tests {
             collen: 0,
             coltype: ColumnType::MYSQL_TYPE_BLOB,
             colflags: ColumnFlags::empty(),
+            ..Default::default()
         };
 
         assert_eq!(column_charset(&column), BIN_GENERAL_CI);
@@ -373,6 +400,7 @@ mod tests {
             collen: 0,
             coltype: ColumnType::MYSQL_TYPE_VAR_STRING,
             colflags: ColumnFlags::BLOB_FLAG,
+            ..Default::default()
         };
 
         assert_eq!(column_charset(&column), BIN_GENERAL_CI);
@@ -461,5 +489,118 @@ mod tests {
             .into_inner();
         assert_eq!(ok_packet.info_ref(), Some(info.as_bytes()));
         assert_eq!(ok_packet.status_flags(), StatusFlags::empty());
+    }
+
+    fn column_with(
+        coltype: ColumnType,
+        colflags: ColumnFlags,
+        charset: u16,
+        decimals: u8,
+    ) -> Column {
+        Column {
+            table: "t".into(),
+            column: "c".into(),
+            collen: 0,
+            coltype,
+            colflags,
+            charset,
+            decimals,
+        }
+    }
+
+    async fn write_column_definition_packets(columns: &[Column]) -> Vec<Vec<u8>> {
+        let capabilities =
+            CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        {
+            let mut writer = PacketWriter::new(server);
+            column_definitions(columns, &mut writer, capabilities)
+                .await
+                .expect("column_definitions succeeds");
+        }
+
+        let mut packets = Vec::new();
+        loop {
+            let mut header = [0u8; 4];
+            match client.read_exact(&mut header).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("reading packet header: {e}"),
+            }
+            let payload_len =
+                (header[0] as usize) | ((header[1] as usize) << 8) | ((header[2] as usize) << 16);
+            let mut payload = vec![0u8; payload_len];
+            client
+                .read_exact(&mut payload)
+                .await
+                .expect("payload body available");
+            packets.push(payload);
+        }
+        packets
+    }
+
+    fn parse_wire_column(payload: &[u8]) -> WireColumn {
+        let mut buf = ParseBuf(payload);
+        WireColumn::deserialize((), &mut buf).expect("ColumnDefinition41 packet to parse")
+    }
+
+    #[tokio::test]
+    async fn column_definition41_writes_charset_and_decimals() {
+        let columns = [
+            // character types default to utf8mb4_general_ci (45) and decimals 0
+            column_with(
+                ColumnType::MYSQL_TYPE_VAR_STRING,
+                ColumnFlags::empty(),
+                0,
+                0,
+            ),
+            // VARBINARY-style: binary charset 63
+            column_with(
+                ColumnType::MYSQL_TYPE_VAR_STRING,
+                ColumnFlags::BINARY_FLAG,
+                63,
+                0,
+            ),
+            column_with(ColumnType::MYSQL_TYPE_FLOAT, ColumnFlags::empty(), 63, 31),
+            column_with(ColumnType::MYSQL_TYPE_DOUBLE, ColumnFlags::empty(), 63, 31),
+            // DECIMAL scale is passed through
+            column_with(
+                ColumnType::MYSQL_TYPE_NEWDECIMAL,
+                ColumnFlags::empty(),
+                63,
+                4,
+            ),
+            column_with(ColumnType::MYSQL_TYPE_DATETIME, ColumnFlags::empty(), 63, 6),
+            // integers and other non-datetime types use decimals 0
+            column_with(ColumnType::MYSQL_TYPE_LONG, ColumnFlags::empty(), 0, 0),
+        ];
+
+        let packets = write_column_definition_packets(&columns).await;
+        assert_eq!(
+            packets.len(),
+            1 + columns.len(),
+            "count packet plus one definition per column"
+        );
+
+        let (count, consumed) = parse_lenenc_int(&packets[0]);
+        assert_eq!(count as usize, columns.len());
+        assert_eq!(consumed, packets[0].len());
+
+        let expected = [
+            (ColumnType::MYSQL_TYPE_VAR_STRING, UTF8MB4_GENERAL_CI, 0u8),
+            (ColumnType::MYSQL_TYPE_VAR_STRING, BIN_GENERAL_CI, 0),
+            (ColumnType::MYSQL_TYPE_FLOAT, BIN_GENERAL_CI, 31),
+            (ColumnType::MYSQL_TYPE_DOUBLE, BIN_GENERAL_CI, 31),
+            (ColumnType::MYSQL_TYPE_NEWDECIMAL, BIN_GENERAL_CI, 4),
+            (ColumnType::MYSQL_TYPE_DATETIME, BIN_GENERAL_CI, 6),
+            (ColumnType::MYSQL_TYPE_LONG, BIN_GENERAL_CI, 0),
+        ];
+
+        for (payload, (coltype, charset, decimals)) in packets[1..].iter().zip(expected) {
+            let wire = parse_wire_column(payload);
+            assert_eq!(wire.column_type(), coltype);
+            assert_eq!(wire.character_set(), charset);
+            assert_eq!(wire.decimals(), decimals);
+        }
     }
 }
