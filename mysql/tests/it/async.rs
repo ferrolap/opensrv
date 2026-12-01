@@ -103,6 +103,7 @@ where
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
                     colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
+                    ..Default::default()
                 },
                 Column {
                     table: String::new(),
@@ -110,6 +111,7 @@ where
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
                     colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
+                    ..Default::default()
                 },
                 Column {
                     table: String::new(),
@@ -117,6 +119,7 @@ where
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_VAR_STRING,
                     colflags: myc::constants::ColumnFlags::empty(),
+                    ..Default::default()
                 },
             ];
             let mut row_writer = results.start(&cols).await?;
@@ -296,6 +299,7 @@ impl AsyncMysqlShim<BufWriter<OwnedWriteHalf>> for InitCountingShim {
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
                     colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
+                    ..Default::default()
                 },
                 Column {
                     table: String::new(),
@@ -303,6 +307,7 @@ impl AsyncMysqlShim<BufWriter<OwnedWriteHalf>> for InitCountingShim {
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
                     colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
+                    ..Default::default()
                 },
                 Column {
                     table: String::new(),
@@ -310,6 +315,7 @@ impl AsyncMysqlShim<BufWriter<OwnedWriteHalf>> for InitCountingShim {
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_VAR_STRING,
                     colflags: myc::constants::ColumnFlags::empty(),
+                    ..Default::default()
                 },
             ];
             let mut row_writer = results.start(&columns).await?;
@@ -393,6 +399,7 @@ async fn no_rows() {
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
                     colflags: myc::constants::ColumnFlags::empty(),
+                    ..Default::default()
                 }];
                 w.start(&cols[..]).await?.finish().await
             }
@@ -520,6 +527,7 @@ async fn empty_on_drop() {
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
                     colflags: myc::constants::ColumnFlags::empty(),
+                    ..Default::default()
                 }];
                 let row_writer = w.start(&cols[..]).await?;
                 row_writer.finish().await
@@ -548,6 +556,7 @@ async fn it_queries_nulls() {
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
                     colflags: myc::constants::ColumnFlags::empty(),
+                    ..Default::default()
                 }];
                 let mut w = w.start(cols).await?;
                 w.write_col(None::<i16>)?;
@@ -579,6 +588,7 @@ async fn it_queries() {
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
                     colflags: myc::constants::ColumnFlags::empty(),
+                    ..Default::default()
                 }];
                 let mut w = w.start(cols).await?;
                 w.write_col(1024i16)?;
@@ -611,6 +621,7 @@ async fn it_queries_many_rows() {
                         collen: 0,
                         coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
                         colflags: myc::constants::ColumnFlags::empty(),
+                        ..Default::default()
                     },
                     Column {
                         table: String::new(),
@@ -618,6 +629,7 @@ async fn it_queries_many_rows() {
                         collen: 0,
                         coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
                         colflags: myc::constants::ColumnFlags::empty(),
+                        ..Default::default()
                     },
                 ];
                 let mut w = w.start(cols).await?;
@@ -654,6 +666,7 @@ async fn it_prepares() {
         collen: 0,
         coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
         colflags: myc::constants::ColumnFlags::empty(),
+        ..Default::default()
     }];
     let cols2 = cols.clone();
     let params = vec![Column {
@@ -662,6 +675,7 @@ async fn it_prepares() {
         collen: 0,
         coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
         colflags: myc::constants::ColumnFlags::empty(),
+        ..Default::default()
     }];
 
     TestingShim::new(
@@ -712,6 +726,7 @@ async fn insert_exec() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_VARCHAR,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
         Column {
             table: String::new(),
@@ -719,6 +734,7 @@ async fn insert_exec() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_VARCHAR,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
         Column {
             table: String::new(),
@@ -726,6 +742,7 @@ async fn insert_exec() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_VARCHAR,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
         Column {
             table: String::new(),
@@ -733,6 +750,7 @@ async fn insert_exec() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_DATETIME,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
         Column {
             table: String::new(),
@@ -740,6 +758,7 @@ async fn insert_exec() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_VARCHAR,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
         Column {
             table: String::new(),
@@ -747,6 +766,7 @@ async fn insert_exec() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_VARCHAR,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
         Column {
             table: String::new(),
@@ -754,6 +774,7 @@ async fn insert_exec() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_VARCHAR,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
     ];
 
@@ -859,6 +880,7 @@ async fn send_long() {
         collen: 0,
         coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
         colflags: myc::constants::ColumnFlags::empty(),
+        ..Default::default()
     }];
     let cols2 = cols.clone();
     let params = vec![Column {
@@ -867,6 +889,7 @@ async fn send_long() {
         collen: 0,
         coltype: myc::constants::ColumnType::MYSQL_TYPE_BLOB,
         colflags: myc::constants::ColumnFlags::empty(),
+        ..Default::default()
     }];
 
     TestingShim::new(
@@ -917,6 +940,7 @@ async fn it_prepares_many() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
         Column {
             table: String::new(),
@@ -924,6 +948,7 @@ async fn it_prepares_many() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
     ];
     let cols2 = cols.clone();
@@ -975,6 +1000,7 @@ async fn prepared_empty() {
         collen: 0,
         coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
         colflags: myc::constants::ColumnFlags::empty(),
+        ..Default::default()
     }];
     let cols2 = cols.clone();
     let params = vec![Column {
@@ -983,6 +1009,7 @@ async fn prepared_empty() {
         collen: 0,
         coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
         colflags: myc::constants::ColumnFlags::empty(),
+        ..Default::default()
     }];
 
     TestingShim::new(
@@ -1015,6 +1042,7 @@ async fn prepared_no_params() {
         collen: 0,
         coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
         colflags: myc::constants::ColumnFlags::empty(),
+        ..Default::default()
     }];
     let cols2 = cols.clone();
     let params = vec![];
@@ -1055,6 +1083,7 @@ async fn prepared_nulls() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
         Column {
             table: String::new(),
@@ -1062,6 +1091,7 @@ async fn prepared_nulls() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
     ];
     let cols2 = cols.clone();
@@ -1072,6 +1102,7 @@ async fn prepared_nulls() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
         Column {
             table: String::new(),
@@ -1079,6 +1110,7 @@ async fn prepared_nulls() {
             collen: 0,
             coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
             colflags: myc::constants::ColumnFlags::empty(),
+            ..Default::default()
         },
     ];
 
@@ -1131,6 +1163,7 @@ async fn prepared_no_rows() {
         collen: 0,
         coltype: myc::constants::ColumnType::MYSQL_TYPE_SHORT,
         colflags: myc::constants::ColumnFlags::empty(),
+        ..Default::default()
     }];
     let cols2 = cols.clone();
     TestingShim::new(
@@ -1201,6 +1234,7 @@ async fn large_packet() {
                     collen: 0,
                     coltype: myc::constants::ColumnType::MYSQL_TYPE_BLOB,
                     colflags: myc::constants::ColumnFlags::empty(),
+                    ..Default::default()
                 }];
                 let mut row_writer = w.start(&cols).await?;
                 let blob_col = vec![0; U24_MAX + 1];
@@ -1248,6 +1282,7 @@ async fn ok_packet_with_info_when_session_track_disabled() {
                                 collen: 0,
                                 coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
                                 colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
+                                ..Default::default()
                             },
                             Column {
                                 table: String::new(),
@@ -1255,6 +1290,7 @@ async fn ok_packet_with_info_when_session_track_disabled() {
                                 collen: 0,
                                 coltype: myc::constants::ColumnType::MYSQL_TYPE_LONG,
                                 colflags: myc::constants::ColumnFlags::UNSIGNED_FLAG,
+                                ..Default::default()
                             },
                             Column {
                                 table: String::new(),
@@ -1262,6 +1298,7 @@ async fn ok_packet_with_info_when_session_track_disabled() {
                                 collen: 0,
                                 coltype: myc::constants::ColumnType::MYSQL_TYPE_VAR_STRING,
                                 colflags: myc::constants::ColumnFlags::empty(),
+                                ..Default::default()
                             },
                         ];
 
@@ -1279,6 +1316,7 @@ async fn ok_packet_with_info_when_session_track_disabled() {
                             collen: 0,
                             coltype: myc::constants::ColumnType::MYSQL_TYPE_VAR_STRING,
                             colflags: myc::constants::ColumnFlags::empty(),
+                            ..Default::default()
                         }];
 
                         let mut row_writer = w.start(cols).await?;
