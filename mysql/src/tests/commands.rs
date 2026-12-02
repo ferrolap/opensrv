@@ -71,20 +71,24 @@ fn it_parses_request() {
 
 #[test]
 fn it_handles_list_fields() {
-    // mysql_list_fields (CommandByte::COM_FIELD_LIST / 0x04) has been deprecated in mysql 5.7 and will be removed
-    // in a future version. The mysql command line tool issues one of these commands after
-    // switching databases with USE <DB>.
-    let data = &[
-        0x21, 0x00, 0x00, 0x00, 0x04, 0x73, 0x65, 0x6c, 0x65, 0x63, 0x74, 0x20, 0x40, 0x40, 0x76,
-        0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x5f, 0x63, 0x6f, 0x6d, 0x6d, 0x65, 0x6e, 0x74, 0x20,
-        0x6c, 0x69, 0x6d, 0x69, 0x74, 0x20, 0x31,
-    ];
-    let r = Cursor::new(&data[..]);
-    let mut pr = PacketReader::new(r);
-    let (_, p) = pr.next().unwrap().unwrap();
-    let (_, cmd) = parse(&p).unwrap();
+    let data = b"\x0e\x00\x00\x00\x04widgets\0name%";
+    let mut pr = PacketReader::new(Cursor::new(&data[..]));
+    let (_, packet) = pr.next().unwrap().unwrap();
     assert_eq!(
-        cmd,
-        Command::ListFields(&b"select @@version_comment limit 1"[..])
+        parse(&packet).unwrap().1,
+        Command::ListFields {
+            table: "widgets",
+            wildcard: "name%",
+        }
     );
+
+    assert_eq!(
+        parse(b"\x04widgets\0").unwrap().1,
+        Command::ListFields {
+            table: "widgets",
+            wildcard: "",
+        }
+    );
+    assert!(parse(b"\x04widgets").is_err());
+    assert!(parse(b"\x04").is_err());
 }

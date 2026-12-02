@@ -75,3 +75,19 @@ Tests for these changes: `mysql/tests/it/ferrolap.rs`
 (`cargo test -p opensrv-mysql --test it ferrolap`). Unit tests in
 `mysql/src/writers.rs` also parse COLUMN_DEFINITION41 packets and assert
 charset and decimals.
+
+## COM_FIELD_LIST dispatch
+
+`opensrv-mysql` dispatches `COM_FIELD_LIST` to `AsyncMysqlShim::on_list_fields`
+with the UTF-8 table name and wildcard as sent by the client. The table name
+must end with a NUL separator, and the wildcard may be empty. The shim handles
+any filtering. If the separator is missing or either field contains invalid
+UTF-8, the server replies with `ER_UNKNOWN_COM_ERROR` (1047 / 08S01), skips
+the hook, and keeps the connection open.
+
+`ListFieldsWriter::finish` sends the supplied column definitions with
+`COM_FIELD_LIST` default-value markers and ends the response with an EOF
+packet or a `0xfe` OK packet according to `CLIENT_DEPRECATE_EOF`.
+`ListFieldsWriter::error` sends a MySQL ERR packet. An override must call
+one of these methods to send a response. The default hook
+preserves the previous empty `0xfe` OK response for all capability settings.

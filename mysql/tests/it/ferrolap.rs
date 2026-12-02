@@ -19,10 +19,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use opensrv_mysql::{
-    AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, DisconnectHook, InitWriter,
-    IntermediaryOptions, ParamParser, QueryResultWriter, StatementMetaWriter,
+    AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnType, DisconnectHook,
+    ErrorKind, InitWriter, IntermediaryOptions, ListFieldsWriter, ParamParser, QueryResultWriter,
+    StatementMetaWriter,
 };
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
@@ -32,6 +33,7 @@ const CLIENT_SSL: u32 = 1 << 11;
 const CLIENT_TRANSACTIONS: u32 = 1 << 13;
 const CLIENT_MULTI_STATEMENTS: u32 = 1 << 16;
 const CLIENT_MULTI_RESULTS: u32 = 1 << 17;
+const CLIENT_SESSION_TRACK: u32 = 1 << 23;
 const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
 
 /// Per-connection salt the shim hands out; differs from upstream's fixed salt.
@@ -121,7 +123,7 @@ async fn start() -> (u16, Calls) {
     (port, calls)
 }
 
-async fn read_packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+async fn read_packet(stream: &mut (impl AsyncRead + Unpin)) -> (u8, Vec<u8>) {
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).await.unwrap();
     let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
@@ -130,7 +132,7 @@ async fn read_packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     (header[3], payload)
 }
 
-async fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
+async fn write_packet(stream: &mut (impl AsyncWrite + Unpin), seq: u8, payload: &[u8]) {
     let mut header = (payload.len() as u32).to_le_bytes();
     header[3] = seq;
     stream.write_all(&header).await.unwrap();
@@ -409,8 +411,11 @@ async fn greeting_advertises_transaction_and_multi_statement_capabilities() {
     assert_eq!(caps & CLIENT_SSL, 0);
 }
 
+type FieldListCalls = Arc<Mutex<Vec<(String, String)>>>;
+
 struct QueryShim {
     caps: Arc<Mutex<Option<CapabilityFlags>>>,
+    field_list_calls: FieldListCalls,
 }
 
 #[async_trait]
@@ -470,6 +475,45 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for QueryShim {
     ) -> io::Result<()> {
         writer.ok().await
     }
+
+    async fn on_list_fields<'a>(
+        &'a mut self,
+        table: &'a str,
+        wildcard: &'a str,
+        writer: ListFieldsWriter<'a, W>,
+    ) -> io::Result<()> {
+        self.field_list_calls
+            .lock()
+            .unwrap()
+            .push((table.to_owned(), wildcard.to_owned()));
+        match table {
+            "empty" => writer.finish(&[]).await,
+            "missing" => {
+                writer
+                    .error(ErrorKind::ER_NO_SUCH_TABLE, b"missing table")
+                    .await
+            }
+            _ => {
+                let columns = [
+                    Column {
+                        table: table.to_owned(),
+                        column: "name".to_owned(),
+                        coltype: ColumnType::MYSQL_TYPE_VAR_STRING,
+                        charset: 255,
+                        ..Default::default()
+                    },
+                    Column {
+                        table: table.to_owned(),
+                        column: "price".to_owned(),
+                        coltype: ColumnType::MYSQL_TYPE_NEWDECIMAL,
+                        decimals: 2,
+                        ..Default::default()
+                    },
+                ];
+                writer.finish(&columns).await
+            }
+        }
+    }
 }
 
 async fn start_query_shim() -> (u16, Arc<Mutex<Option<CapabilityFlags>>>) {
@@ -480,7 +524,15 @@ async fn start_query_shim() -> (u16, Arc<Mutex<Option<CapabilityFlags>>>) {
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let (read, write) = stream.into_split();
-        let _ = AsyncMysqlIntermediary::run_on(QueryShim { caps: shim_caps }, read, write).await;
+        let _ = AsyncMysqlIntermediary::run_on(
+            QueryShim {
+                caps: shim_caps,
+                field_list_calls: Arc::default(),
+            },
+            read,
+            write,
+        )
+        .await;
     });
     (port, caps)
 }
@@ -517,6 +569,176 @@ async fn query_result_writer_exposes_client_capabilities() {
         seen.contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS),
         "client declared MULTI_STATEMENTS: {seen:?}"
     );
+}
+
+const FIELD_LIST_BASE_CAPS: u32 =
+    CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+const FIELD_LIST_EOF: &[u8] = &[0xfe, 0, 0, 0, 0];
+const FIELD_LIST_OK: &[u8] = &[0xfe, 0, 0, 0, 0, 0, 0];
+
+async fn connect_field_list_client<B>(
+    shim: B,
+    capabilities: u32,
+) -> (DuplexStream, tokio::task::JoinHandle<io::Result<()>>)
+where
+    B: AsyncMysqlShim<WriteHalf<DuplexStream>, Error = io::Error> + Send + Sync + 'static,
+{
+    let (mut client, server) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(server);
+    let server = tokio::spawn(AsyncMysqlIntermediary::run_on(shim, read, write));
+    let _greeting = read_packet(&mut client).await;
+    let first = handshake_response_with(
+        FIELD_LIST_BASE_CAPS | capabilities,
+        "u",
+        "mysql_native_password",
+        &[0x42; 20],
+    );
+    write_packet(&mut client, 1, &first).await;
+    let (seq, payload) = read_packet(&mut client).await;
+    assert_eq!(seq, 2);
+    assert_eq!(payload[0], 0x00, "expected OK, got {payload:?}");
+    (client, server)
+}
+
+fn assert_field_list_column(
+    mut payload: &[u8],
+    table: &[u8],
+    name: &[u8],
+    charset: u16,
+    decimals: u8,
+) {
+    for expected in [b"def".as_slice(), b"", table, b"", name, b""] {
+        let (len, rest) = payload.split_first().unwrap();
+        let (value, rest) = rest.split_at(usize::from(*len));
+        assert_eq!(value, expected);
+        payload = rest;
+    }
+    assert_eq!(payload.len(), 14);
+    assert_eq!(payload[0], 0x0c);
+    assert_eq!(u16::from_le_bytes([payload[1], payload[2]]), charset);
+    assert_eq!(payload[10], decimals);
+    assert_eq!(payload[13], 0xfb);
+}
+
+#[tokio::test]
+async fn field_list_sends_columns_and_negotiated_terminator() {
+    for (cap, terminator) in [(0, FIELD_LIST_EOF), (CLIENT_DEPRECATE_EOF, FIELD_LIST_OK)] {
+        let calls = FieldListCalls::default();
+        let (mut stream, server) = connect_field_list_client(
+            QueryShim {
+                caps: Arc::default(),
+                field_list_calls: Arc::clone(&calls),
+            },
+            cap,
+        )
+        .await;
+
+        write_packet(&mut stream, 0, b"\x04widgets\0na%").await;
+        let (seq, name) = read_packet(&mut stream).await;
+        assert_eq!(seq, 1);
+        assert_field_list_column(&name, b"widgets", b"name", 255, 0);
+        let (seq, price) = read_packet(&mut stream).await;
+        assert_eq!(seq, 2);
+        assert_field_list_column(&price, b"widgets", b"price", 63, 2);
+        let (seq, end) = read_packet(&mut stream).await;
+        assert_eq!((seq, end.as_slice()), (3, terminator));
+
+        write_packet(&mut stream, 0, b"\x04empty\0").await;
+        let (seq, end) = read_packet(&mut stream).await;
+        assert_eq!((seq, end.as_slice()), (1, terminator));
+
+        write_packet(&mut stream, 0, b"\x04missing\0").await;
+        let (seq, err) = read_packet(&mut stream).await;
+        assert_eq!(seq, 1);
+        assert_eq!(err, b"\xff\x7a\x04#42S02missing table");
+
+        write_packet(&mut stream, 0, b"\x01").await;
+        let mut remaining = Vec::new();
+        stream.read_to_end(&mut remaining).await.unwrap();
+        assert!(remaining.is_empty());
+        server.await.unwrap().unwrap();
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(table, wildcard)| (table.as_str(), wildcard.as_str()))
+                .collect::<Vec<_>>(),
+            [("widgets", "na%"), ("empty", ""), ("missing", "")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn field_list_default_hook_preserves_legacy_reply() {
+    for cap in [
+        0,
+        CLIENT_DEPRECATE_EOF,
+        CLIENT_SESSION_TRACK,
+        CLIENT_DEPRECATE_EOF | CLIENT_SESSION_TRACK,
+    ] {
+        let (mut stream, server) = connect_field_list_client(
+            Shim {
+                calls: Arc::default(),
+            },
+            cap,
+        )
+        .await;
+        stream
+            .write_all(&frame(0, b"\x04widgets\0na%"))
+            .await
+            .unwrap();
+        stream.write_all(&frame(0, b"\x01")).await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        let mut expected = FIELD_LIST_OK.to_vec();
+        if cap & CLIENT_SESSION_TRACK != 0 {
+            expected.push(0); // Length of the empty info string.
+        }
+        assert_eq!(reply, frame(1, &expected));
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn field_list_rejects_invalid_utf8() {
+    for payload in [b"\x04\xff\0%".as_slice(), b"\x04widgets\0\xff"] {
+        assert_field_list_rejected(payload).await;
+    }
+}
+
+#[tokio::test]
+async fn field_list_rejects_missing_table_terminator() {
+    for payload in [b"\x04".as_slice(), b"\x04widgets"] {
+        assert_field_list_rejected(payload).await;
+    }
+}
+
+async fn assert_field_list_rejected(payload: &[u8]) {
+    let calls = FieldListCalls::default();
+    let (mut stream, server) = connect_field_list_client(
+        QueryShim {
+            caps: Arc::default(),
+            field_list_calls: Arc::clone(&calls),
+        },
+        0,
+    )
+    .await;
+
+    write_packet(&mut stream, 0, payload).await;
+    let (seq, err) = read_packet(&mut stream).await;
+    assert_eq!(
+        (seq, err.as_slice()),
+        (1, b"\xff\x17\x04#08S01Unknown command".as_slice())
+    );
+
+    write_packet(&mut stream, 0, b"\x0e").await;
+    let (seq, ok) = read_packet(&mut stream).await;
+    assert_eq!((seq, ok.as_slice()), (1, &[0; 7][..]));
+
+    write_packet(&mut stream, 0, b"\x01").await;
+    server.await.unwrap().unwrap();
+    assert!(calls.lock().unwrap().is_empty());
 }
 
 /// Writes one OK, flushes it with `flush_pending_more`, then waits for the test

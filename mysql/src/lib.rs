@@ -127,7 +127,9 @@ pub struct OkResponse {
 
 pub use crate::errorcodes::ErrorKind;
 pub use crate::params::{ParamParser, ParamValue, Params};
-pub use crate::resultset::{InitWriter, QueryResultWriter, RowWriter, StatementMetaWriter};
+pub use crate::resultset::{
+    InitWriter, ListFieldsWriter, QueryResultWriter, RowWriter, StatementMetaWriter,
+};
 pub use crate::value::{decode::to_naive_datetime, ToMysqlValue, Value, ValueInner};
 use crate::{commands::ClientHandshake, packet_reader::PacketReader, packet_writer::PacketWriter};
 
@@ -232,6 +234,25 @@ pub trait AsyncMysqlShim<W: Send> {
         _: &'a str,
         _: InitWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Called when the client requests column metadata with `COM_FIELD_LIST`.
+    ///
+    /// The shim receives the wildcard as sent by the client and handles any filtering.
+    /// The default response is the legacy empty OK packet with header `0xfe`.
+    /// An override must call [ListFieldsWriter::finish] or [ListFieldsWriter::error]
+    /// to send a response to the client.
+    async fn on_list_fields<'a>(
+        &'a mut self,
+        _table: &'a str,
+        _wildcard: &'a str,
+        writer: ListFieldsWriter<'a, W>,
+    ) -> Result<(), Self::Error>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        writer.finish_with_ok().await?;
         Ok(())
     }
 }
@@ -900,22 +921,12 @@ where
                             stmts.remove(&stmt);
                             // NOTE: spec dictates no response from server
                         }
-                        Command::ListFields(_) => {
-                            // mysql_list_fields (CommandByte::COM_FIELD_LIST / 0x04) has been deprecated in mysql 5.7
-                            // and will be removed in a future version.
-                            // The mysql command line tool issues one of these commands after switching databases with USE <DB>.
-                            // Return a invalid column definitions lead to incorrect mariadb-client behaviour,
-                            // see https://github.com/datafuselabs/databend/issues/4439
-                            let ok_packet = OkResponse {
-                                header: 0xfe,
-                                ..Default::default()
+                        Command::ListFields { table, wildcard } => {
+                            let writer = ListFieldsWriter {
+                                client_capabilities: self.client_capabilities,
+                                writer: &mut self.writer,
                             };
-                            writers::write_ok_packet(
-                                &mut self.writer,
-                                self.client_capabilities,
-                                ok_packet,
-                            )
-                            .await?;
+                            self.shim.on_list_fields(table, wildcard, writer).await?;
                         }
                         Command::Init(schema) => {
                             let w = InitWriter {
@@ -949,11 +960,8 @@ where
                     // if parser err, we need also stay the conn,
                     // because we can not support all command.
                     //
-                    // Ferrolap fork: answer unrecognized commands (including
-                    // COM_CHANGE_USER, COM_RESET_CONNECTION and COM_PROCESS_KILL)
-                    // with ER_UNKNOWN_COM_ERROR (1047 / 08S01) instead of an OK
-                    // packet, so a client is never told an unsupported command
-                    // succeeded.
+                    // Ferrolap fork: report malformed and unsupported commands
+                    // with ER_UNKNOWN_COM_ERROR (1047 / 08S01).
                     writers::write_err(
                         ErrorKind::ER_UNKNOWN_COM_ERROR,
                         b"Unknown command",
