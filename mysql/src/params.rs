@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
 use crate::myc;
 use crate::{StatementData, Value};
 
@@ -25,7 +23,6 @@ use crate::{StatementData, Value};
 pub struct ParamParser<'a> {
     pub(crate) params: u16,
     pub(crate) bytes: &'a [u8],
-    pub(crate) long_data: &'a HashMap<u16, Vec<u8>>,
     pub(crate) bound_types: &'a mut Vec<(myc::constants::ColumnType, bool)>,
 }
 
@@ -34,7 +31,6 @@ impl<'a> ParamParser<'a> {
         ParamParser {
             params: stmt.params,
             bytes: input,
-            long_data: &stmt.long_data,
             bound_types: &mut stmt.bound_types,
         }
     }
@@ -49,7 +45,6 @@ impl<'a> IntoIterator for ParamParser<'a> {
             input: self.bytes,
             nullmap: None,
             col: 0,
-            long_data: self.long_data,
             bound_types: self.bound_types,
         }
     }
@@ -61,7 +56,6 @@ pub struct Params<'a> {
     input: &'a [u8],
     nullmap: Option<&'a [u8]>,
     col: u16,
-    long_data: &'a HashMap<u16, Vec<u8>>,
     bound_types: &'a mut Vec<(myc::constants::ColumnType, bool)>,
 }
 
@@ -121,14 +115,10 @@ impl<'a> Iterator for Params<'a> {
             unreachable!();
         }
 
-        let v = if let Some(data) = self.long_data.get(&self.col) {
-            Value::bytes(&data[..])
-        } else {
-            Value::parse_from(&mut self.input, pt.0, pt.1).unwrap()
-        };
+        let value = Value::parse_from(&mut self.input, pt.0, pt.1).unwrap();
         self.col += 1;
         Some(ParamValue {
-            value: v,
+            value,
             coltype: pt.0,
         })
     }

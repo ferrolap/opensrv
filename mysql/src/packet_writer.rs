@@ -60,8 +60,9 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
         if !builder.is_empty() {
             let raw_packet = builder.take_buffer();
 
-            // split the rww buffer at the boundary of size U24_MAX
-            let chunks = raw_packet.chunks(U24_MAX);
+            // A full chunk signals that another packet follows, even at the end of a message.
+            let terminator = (raw_packet.len() % U24_MAX == 0).then_some(&[][..]);
+            let chunks = raw_packet.chunks(U24_MAX).chain(terminator);
             let mut header = [0; PACKET_HEADER_SIZE];
             for chunk in chunks {
                 // prepare the header
@@ -146,5 +147,46 @@ impl PacketBuilder {
 
     fn seq(&self) -> u8 {
         self.seq
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn assert_chunks(payload_len: usize, expected: &[(usize, u8)]) {
+        let mut output = Vec::new();
+        let mut writer = PacketWriter::new(&mut output);
+        writer.set_seq(254);
+        writer.write_all(&vec![0x42; payload_len]).unwrap();
+        writer.end_packet().await.unwrap();
+        writer.write_all(b"x").unwrap();
+        writer.end_packet().await.unwrap();
+
+        let mut packets = output.as_slice();
+        for &(len, seq) in expected {
+            assert_eq!(LittleEndian::read_u24(packets) as usize, len);
+            assert_eq!(packets[3], seq);
+            let (payload, remaining) = packets[4..].split_at(len);
+            assert!(payload.iter().all(|&byte| byte == 0x42));
+            packets = remaining;
+        }
+        let next_seq = expected.last().unwrap().1.wrapping_add(1);
+        assert_eq!(packets, &[1, 0, 0, next_seq, b'x']);
+    }
+
+    #[tokio::test]
+    async fn full_chunk_has_empty_continuation() {
+        assert_chunks(U24_MAX, &[(U24_MAX, 254), (0, 255)]).await;
+    }
+
+    #[tokio::test]
+    async fn full_chunk_then_short_chunk_needs_no_empty_continuation() {
+        assert_chunks(U24_MAX + 1, &[(U24_MAX, 254), (1, 255)]).await;
+    }
+
+    #[tokio::test]
+    async fn short_chunk_needs_no_empty_continuation() {
+        assert_chunks(3, &[(3, 254)]).await;
     }
 }
