@@ -49,6 +49,75 @@ impl<'a, W: 'a + AsyncWrite + Unpin> InitWriter<'a, W> {
     }
 }
 
+/// Sends the response to a client `COM_PROCESS_KILL` command.
+#[must_use]
+pub struct ProcessKillWriter<'a, W> {
+    pub(crate) client_capabilities: CapabilityFlags,
+    pub(crate) writer: &'a mut PacketWriter<W>,
+}
+
+impl<W: AsyncWrite + Unpin> ProcessKillWriter<'_, W> {
+    /// Send an OK packet.
+    pub async fn ok(self) -> io::Result<()> {
+        writers::write_ok_packet(self.writer, self.client_capabilities, OkResponse::default()).await
+    }
+
+    /// Send an ERR packet.
+    pub async fn error<E>(self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    where
+        E: Borrow<[u8]> + ?Sized,
+    {
+        writers::write_err(kind, msg.borrow(), self.writer).await
+    }
+}
+
+/// Convenience type for responding to a client `COM_FIELD_LIST` command.
+#[must_use]
+pub struct ListFieldsWriter<'a, W> {
+    pub(crate) client_capabilities: CapabilityFlags,
+    pub(crate) writer: &'a mut PacketWriter<W>,
+}
+
+impl<W: AsyncWrite + Unpin> ListFieldsWriter<'_, W> {
+    /// Send the supplied column definitions followed by the negotiated terminator.
+    pub async fn finish<'c, I>(self, columns: I) -> io::Result<()>
+    where
+        I: IntoIterator<Item = &'c Column>,
+    {
+        writers::write_column_definitions_41(columns, self.writer, self.client_capabilities, true)
+            .await?;
+
+        if self
+            .client_capabilities
+            .contains(CapabilityFlags::CLIENT_DEPRECATE_EOF)
+        {
+            self.finish_with_ok().await?;
+        }
+
+        Ok(())
+    }
+
+    /// Send an ERR packet in response to the field list request.
+    pub async fn error<E>(self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    where
+        E: Borrow<[u8]> + ?Sized,
+    {
+        writers::write_err(kind, msg.borrow(), self.writer).await
+    }
+
+    pub(crate) async fn finish_with_ok(self) -> io::Result<()> {
+        writers::write_ok_packet(
+            self.writer,
+            self.client_capabilities,
+            OkResponse {
+                header: 0xfe,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+}
+
 /// Convenience type for responding to a client `PREPARE` command.
 ///
 /// This type should not be dropped without calling

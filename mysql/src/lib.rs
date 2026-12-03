@@ -115,7 +115,8 @@ pub struct OkResponse {
     pub affected_rows: u64,
     /// insert_id in update/insert
     pub last_insert_id: u64,
-    /// StatusFlags associated with this query
+    /// Status flags for this response, combined with the connection baseline.
+    /// These flags cannot clear flags in the baseline.
     pub status_flags: StatusFlags,
     /// Warnings
     pub warnings: u16,
@@ -127,9 +128,19 @@ pub struct OkResponse {
 
 pub use crate::errorcodes::ErrorKind;
 pub use crate::params::{ParamParser, ParamValue, Params};
-pub use crate::resultset::{InitWriter, QueryResultWriter, RowWriter, StatementMetaWriter};
+pub use crate::resultset::{
+    InitWriter, ListFieldsWriter, ProcessKillWriter, QueryResultWriter, RowWriter,
+    StatementMetaWriter,
+};
 pub use crate::value::{decode::to_naive_datetime, ToMysqlValue, Value, ValueInner};
 use crate::{commands::ClientHandshake, packet_reader::PacketReader, packet_writer::PacketWriter};
+
+fn connection_status(mut status: StatusFlags) -> StatusFlags {
+    status.remove(
+        StatusFlags::SERVER_MORE_RESULTS_EXISTS | StatusFlags::SERVER_SESSION_STATE_CHANGED,
+    );
+    status
+}
 
 const SCRAMBLE_SIZE: usize = 20;
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
@@ -141,6 +152,16 @@ pub trait AsyncMysqlShim<W: Send> {
     ///
     /// Must implement `From<io::Error>` so that transport-level errors can be lifted.
     type Error: From<io::Error>;
+
+    /// Initial connection status advertised in the greeting and included in OK and EOF responses.
+    ///
+    /// The value must stay stable from the greeting through the start of authentication,
+    /// when the response writer captures it. The writer adds the baseline to each
+    /// response's status flags. `SERVER_MORE_RESULTS_EXISTS` and
+    /// `SERVER_SESSION_STATE_CHANGED` are reserved for individual responses.
+    fn server_status(&self) -> StatusFlags {
+        StatusFlags::SERVER_STATUS_AUTOCOMMIT
+    }
 
     /// Server version
     fn version(&self) -> String {
@@ -234,6 +255,61 @@ pub trait AsyncMysqlShim<W: Send> {
     ) -> Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Called when the client requests column metadata with `COM_FIELD_LIST`.
+    ///
+    /// The shim receives the wildcard as sent by the client and handles any filtering.
+    /// The default response is the legacy empty OK packet with header `0xfe`.
+    /// An override must call [ListFieldsWriter::finish] or [ListFieldsWriter::error]
+    /// to send a response to the client.
+    async fn on_list_fields<'a>(
+        &'a mut self,
+        _table: &'a str,
+        _wildcard: &'a str,
+        writer: ListFieldsWriter<'a, W>,
+    ) -> Result<(), Self::Error>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        writer.finish_with_ok().await?;
+        Ok(())
+    }
+
+    /// Called when the client requests a process list with `COM_PROCESS_INFO`.
+    ///
+    /// An override must send a response using the provided [`QueryResultWriter`].
+    /// A successful response has the same columns as `SHOW PROCESSLIST`.
+    /// The default sends `ER_UNKNOWN_COM_ERROR`.
+    async fn on_process_info<'a>(
+        &'a mut self,
+        results: QueryResultWriter<'a, W>,
+    ) -> Result<(), Self::Error>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        results
+            .error(ErrorKind::ER_UNKNOWN_COM_ERROR, b"Unknown command")
+            .await?;
+        Ok(())
+    }
+
+    /// Called when the client requests that a connection be killed with `COM_PROCESS_KILL`.
+    ///
+    /// An override must send an OK or ERR packet using the provided [`ProcessKillWriter`].
+    /// The default sends `ER_UNKNOWN_COM_ERROR`.
+    async fn on_process_kill<'a>(
+        &'a mut self,
+        _id: u32,
+        writer: ProcessKillWriter<'a, W>,
+    ) -> Result<(), Self::Error>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        writer
+            .error(ErrorKind::ER_UNKNOWN_COM_ERROR, b"Unknown command")
+            .await?;
+        Ok(())
+    }
 }
 
 /// Callback invoked when the client is known to be gone while
@@ -295,7 +371,6 @@ pub struct IntermediaryOptions {
 
 #[derive(Default)]
 struct StatementData {
-    long_data: HashMap<u16, Vec<u8>>,
     bound_types: Vec<(myc::constants::ColumnType, bool)>,
     params: u16,
 }
@@ -390,8 +465,9 @@ where
             scramble: shim.salt(),
         };
 
-        AsyncMysqlIntermediary::<B, R, W>::init_before_ssl_with_config(
+        Self::init_before_ssl_with_config_and_status(
             &config,
+            shim.server_status(),
             input_stream,
             output_stream,
             #[cfg(feature = "tls")]
@@ -403,6 +479,31 @@ where
 
     pub async fn init_before_ssl_with_config(
         config: &ServerHandshakeConfig,
+        input_stream: R,
+        output_stream: &mut W,
+        #[cfg(feature = "tls")] tls_conf: &Option<std::sync::Arc<ServerConfig>>,
+    ) -> io::Result<(
+        bool,
+        (ClientHandshake, u8, CapabilityFlags, PacketReader<R>),
+    )> {
+        Self::init_before_ssl_with_config_and_status(
+            config,
+            StatusFlags::SERVER_STATUS_AUTOCOMMIT,
+            input_stream,
+            output_stream,
+            #[cfg(feature = "tls")]
+            tls_conf,
+        )
+        .await
+    }
+
+    /// Send a greeting with explicit status flags when the shim is constructed after the handshake.
+    ///
+    /// The explicit status must match [`AsyncMysqlShim::server_status`] on the shim
+    /// used for authentication. Packet-specific flags are excluded from the greeting.
+    pub async fn init_before_ssl_with_config_and_status(
+        config: &ServerHandshakeConfig,
+        server_status: StatusFlags,
         input_stream: R,
         output_stream: &mut W,
         #[cfg(feature = "tls")] tls_conf: &Option<std::sync::Arc<ServerConfig>>,
@@ -449,7 +550,7 @@ where
         writer.write_all(&server_capabilities_vec[..2])?; // The lower 2 bytes of the Capabilities Flags, 0x42
                                                           // self.writer.write_all(&[0x00, 0x42])?;
         writer.write_all(&[myc::constants::UTF8MB4_GENERAL_CI as u8])?; // utf8mb4_general_ci
-        writer.write_all(&[0x00, 0x00])?; // status_flags
+        writer.write_all(&connection_status(server_status).bits().to_le_bytes())?; // status_flags
         writer.write_all(&server_capabilities_vec[2..4])?; // The upper 2 bytes of the Capabilities Flags
 
         if default_auth_plugin.is_empty() {
@@ -506,7 +607,7 @@ where
             })?
             .1;
 
-        writer.set_seq(seq + 1);
+        writer.set_seq(seq.wrapping_add(1));
 
         #[cfg(not(feature = "tls"))]
         if handshake.capabilities.contains(CapabilityFlags::CLIENT_SSL) {
@@ -531,6 +632,8 @@ where
         #[cfg(not(feature = "tls"))] handshake: ClientHandshake,
         mut seq: u8,
     ) -> Result<(), B::Error> {
+        self.writer.server_status = connection_status(self.shim.server_status());
+
         #[cfg(feature = "tls")]
         if handshake.capabilities.contains(CapabilityFlags::CLIENT_SSL) {
             let (_seq, hs) = self.reader.next_async().await?.ok_or_else(|| {
@@ -569,7 +672,7 @@ where
                 })?
                 .1;
 
-            self.writer.set_seq(seq + 1);
+            self.writer.set_seq(seq.wrapping_add(1));
         }
 
         let scramble = self.shim.salt();
@@ -610,7 +713,7 @@ where
                 if !auth_plugin_expect.is_empty() && client_plugin != auth_plugin_expect.as_bytes()
                 {
                     auth_response.clear();
-                    self.writer.set_seq(seq + 1);
+                    self.writer.set_seq(seq.wrapping_add(1));
                     self.writer.write_all(&[0xfe])?;
                     self.writer.write_all(auth_plugin_expect.as_bytes())?;
                     self.writer.write_all(&[0x00])?;
@@ -634,7 +737,7 @@ where
                     }
                 }
 
-                self.writer.set_seq(seq + 1);
+                self.writer.set_seq(seq.wrapping_add(1));
 
                 if !self
                     .shim
@@ -760,12 +863,21 @@ where
         result.map(|()| fired)
     }
 
+    async fn write_unknown_command(&mut self) -> io::Result<()> {
+        writers::write_err(
+            ErrorKind::ER_UNKNOWN_COM_ERROR,
+            b"Unknown command",
+            &mut self.writer,
+        )
+        .await
+    }
+
     async fn run(mut self) -> Result<(), B::Error> {
         use crate::commands::Command;
 
         let mut stmts: HashMap<u32, _> = HashMap::new();
         while let Some((seq, packet)) = self.reader.next_async().await? {
-            self.writer.set_seq(seq + 1);
+            self.writer.set_seq(seq.wrapping_add(1));
             let res = commands::parse(&packet);
             match res {
                 Ok(cmd) => {
@@ -862,13 +974,7 @@ where
                                 .await?;
                         }
                         Command::Execute { stmt, params } => {
-                            let state = stmts.get_mut(&stmt).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("asked to execute unknown statement {stmt}"),
-                                )
-                            })?;
-                            {
+                            if let Some(state) = stmts.get_mut(&stmt) {
                                 let params = params::ParamParser::new(params, state);
                                 let w = QueryResultWriter::new(
                                     &mut self.writer,
@@ -876,46 +982,39 @@ where
                                     self.client_capabilities,
                                 );
                                 self.shim.on_execute(stmt, params, w).await?;
+                            } else {
+                                self.write_unknown_command().await?;
                             }
-                            state.long_data.clear();
                         }
-                        Command::SendLongData { stmt, param, data } => {
-                            stmts
-                                .get_mut(&stmt)
-                                .ok_or_else(|| {
-                                    io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!(
-                                            "got long data packet for unknown statement {stmt}"
-                                        ),
-                                    )
-                                })?
-                                .long_data
-                                .entry(param)
-                                .or_insert_with(Vec::new)
-                                .extend(data);
+                        Command::SendLongData => {
+                            self.write_unknown_command().await?;
+                        }
+                        Command::ProcessInfo => {
+                            let writer = QueryResultWriter::new(
+                                &mut self.writer,
+                                false,
+                                self.client_capabilities,
+                            );
+                            self.shim.on_process_info(writer).await?;
+                        }
+                        Command::ProcessKill(id) => {
+                            let writer = ProcessKillWriter {
+                                client_capabilities: self.client_capabilities,
+                                writer: &mut self.writer,
+                            };
+                            self.shim.on_process_kill(id, writer).await?;
                         }
                         Command::Close(stmt) => {
                             self.shim.on_close(stmt).await;
                             stmts.remove(&stmt);
                             // NOTE: spec dictates no response from server
                         }
-                        Command::ListFields(_) => {
-                            // mysql_list_fields (CommandByte::COM_FIELD_LIST / 0x04) has been deprecated in mysql 5.7
-                            // and will be removed in a future version.
-                            // The mysql command line tool issues one of these commands after switching databases with USE <DB>.
-                            // Return a invalid column definitions lead to incorrect mariadb-client behaviour,
-                            // see https://github.com/datafuselabs/databend/issues/4439
-                            let ok_packet = OkResponse {
-                                header: 0xfe,
-                                ..Default::default()
+                        Command::ListFields { table, wildcard } => {
+                            let writer = ListFieldsWriter {
+                                client_capabilities: self.client_capabilities,
+                                writer: &mut self.writer,
                             };
-                            writers::write_ok_packet(
-                                &mut self.writer,
-                                self.client_capabilities,
-                                ok_packet,
-                            )
-                            .await?;
+                            self.shim.on_list_fields(table, wildcard, writer).await?;
                         }
                         Command::Init(schema) => {
                             let w = InitWriter {
@@ -946,20 +1045,7 @@ where
                     self.writer.flush_all().await?;
                 }
                 Err(_) => {
-                    // if parser err, we need also stay the conn,
-                    // because we can not support all command.
-                    //
-                    // Ferrolap fork: answer unrecognized commands (including
-                    // COM_CHANGE_USER, COM_RESET_CONNECTION and COM_PROCESS_KILL)
-                    // with ER_UNKNOWN_COM_ERROR (1047 / 08S01) instead of an OK
-                    // packet, so a client is never told an unsupported command
-                    // succeeded.
-                    writers::write_err(
-                        ErrorKind::ER_UNKNOWN_COM_ERROR,
-                        b"Unknown command",
-                        &mut self.writer,
-                    )
-                    .await?;
+                    self.write_unknown_command().await?;
                     self.writer.flush_all().await?;
                 }
             }

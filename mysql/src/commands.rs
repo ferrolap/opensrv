@@ -172,19 +172,14 @@ fn read_length_encoded_number(i: &[u8]) -> nom::IResult<&[u8], u64> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command<'a> {
     Query(&'a [u8]),
-    ListFields(&'a [u8]),
+    ListFields { table: &'a str, wildcard: &'a str },
     Close(u32),
     Prepare(&'a [u8]),
     Init(&'a [u8]),
-    Execute {
-        stmt: u32,
-        params: &'a [u8],
-    },
-    SendLongData {
-        stmt: u32,
-        param: u16,
-        data: &'a [u8],
-    },
+    Execute { stmt: u32, params: &'a [u8] },
+    SendLongData,
+    ProcessInfo,
+    ProcessKill(u32),
     Ping,
     Quit,
 }
@@ -196,31 +191,25 @@ pub fn execute(i: &[u8]) -> nom::IResult<&[u8], Command<'_>> {
     Ok((&[], Command::Execute { stmt, params: i }))
 }
 
-pub fn send_long_data(i: &[u8]) -> nom::IResult<&[u8], Command<'_>> {
-    let (i, stmt) = nom::number::complete::le_u32(i)?;
-    let (i, param) = nom::number::complete::le_u16(i)?;
-    Ok((
-        &[],
-        Command::SendLongData {
-            stmt,
-            param,
-            data: i,
-        },
-    ))
+fn list_fields(payload: &[u8]) -> Option<Command<'_>> {
+    let mut parts = payload.splitn(2, |&byte| byte == 0);
+    let table = std::str::from_utf8(parts.next()?).ok()?;
+    let wildcard = std::str::from_utf8(parts.next()?).ok()?;
+    Some(Command::ListFields { table, wildcard })
 }
 
 pub fn parse(i: &[u8]) -> nom::IResult<&[u8], Command<'_>> {
     use nom::bytes::complete::tag;
-    use nom::combinator::{map, rest};
+    use nom::combinator::{all_consuming, map, map_opt, rest};
     use nom::sequence::preceded;
     nom::branch::alt((
         map(
             preceded(tag(&[CommandByte::COM_QUERY as u8]), rest),
             Command::Query,
         ),
-        map(
+        map_opt(
             preceded(tag(&[CommandByte::COM_FIELD_LIST as u8]), rest),
-            Command::ListFields,
+            list_fields,
         ),
         map(
             preceded(tag(&[CommandByte::COM_INIT_DB as u8]), rest),
@@ -231,9 +220,20 @@ pub fn parse(i: &[u8]) -> nom::IResult<&[u8], Command<'_>> {
             Command::Prepare,
         ),
         preceded(tag(&[CommandByte::COM_STMT_EXECUTE as u8]), execute),
-        preceded(
-            tag(&[CommandByte::COM_STMT_SEND_LONG_DATA as u8]),
-            send_long_data,
+        map(
+            preceded(tag(&[CommandByte::COM_STMT_SEND_LONG_DATA as u8]), rest),
+            |_| Command::SendLongData,
+        ),
+        map(
+            all_consuming(tag(&[CommandByte::COM_PROCESS_INFO as u8])),
+            |_| Command::ProcessInfo,
+        ),
+        map(
+            preceded(
+                tag(&[CommandByte::COM_PROCESS_KILL as u8]),
+                all_consuming(nom::number::complete::le_u32),
+            ),
+            Command::ProcessKill,
         ),
         map(
             preceded(

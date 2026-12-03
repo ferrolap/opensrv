@@ -75,3 +75,58 @@ Tests for these changes: `mysql/tests/it/ferrolap.rs`
 (`cargo test -p opensrv-mysql --test it ferrolap`). Unit tests in
 `mysql/src/writers.rs` also parse COLUMN_DEFINITION41 packets and assert
 charset and decimals.
+
+## COM_FIELD_LIST dispatch
+
+`opensrv-mysql` dispatches `COM_FIELD_LIST` to `AsyncMysqlShim::on_list_fields`
+with the UTF-8 table name and wildcard as sent by the client. The table name
+must end with a NUL separator, and the wildcard may be empty. The shim handles
+any filtering. If the separator is missing or either field contains invalid
+UTF-8, the server replies with `ER_UNKNOWN_COM_ERROR` (1047 / 08S01), skips
+the hook, and keeps the connection open.
+
+`ListFieldsWriter::finish` sends the supplied column definitions with
+`COM_FIELD_LIST` default-value markers and ends the response with an EOF
+packet or a `0xfe` OK packet according to `CLIENT_DEPRECATE_EOF`.
+`ListFieldsWriter::error` sends a MySQL ERR packet. An override must call
+one of these methods to send a response. The default hook
+preserves the previous empty `0xfe` OK response for all capability settings.
+
+## Packet framing and command dispatch
+
+- After a `0xFFFFFF`-byte chunk, `PacketReader` waits for a short or empty
+  continuation packet to complete the logical message and returns that
+  final packet's sequence ID. A continuation with an unexpected sequence ID
+  causes a framing error and closes the connection.
+- Sequence IDs wrap from 255 to 0 when assembling an incoming multi-packet
+  message and when setting the first response sequence ID, including for
+  handshake and authentication responses.
+- `PacketWriter` ends every logical message whose payload is a positive
+  multiple of 16,777,215 bytes with a zero-length continuation packet.
+  The continuation uses the next sequence ID.
+- `COM_STMT_SEND_LONG_DATA` returns `ER_UNKNOWN_COM_ERROR`
+  (1047 / 08S01, `Unknown command`) for any statement ID and stores no data.
+  The connection remains open and accepts a subsequent `COM_PING`.
+- `COM_STMT_EXECUTE` with an unknown statement ID returns the same 1047 error
+  and keeps the connection open. The Ferrolap design already specifies 1047
+  for unknown IDs on both commands rather than MySQL's
+  `ER_UNKNOWN_STMT_HANDLER` (1243).
+- `COM_PROCESS_INFO` dispatches to `AsyncMysqlShim::on_process_info` with a
+  `QueryResultWriter` for a text result set shaped like `SHOW PROCESSLIST`
+  without `FULL`. `COM_PROCESS_KILL` dispatches to
+  `AsyncMysqlShim::on_process_kill` with a four-byte little-endian thread ID
+  and a `ProcessKillWriter` for an OK or ERR packet, such as
+  `ER_NO_SUCH_THREAD` (1094 / HY000, `Unknown thread id: <id>`).
+  Overrides must send a response. The default hooks return 1047 and keep the
+  connection open. `COM_PROCESS_INFO` with trailing bytes after the command
+  byte returns 1047, skips the hook, and keeps the connection open.
+  A kill payload whose length differs from four bytes
+  returns 1047, skips the hook, and keeps the connection open.
+
+## Connection status on the wire
+
+- MySQL greetings, authentication OK packets, and subsequent OK and EOF
+  responses now advertise `SERVER_STATUS_AUTOCOMMIT` by default. Shims can
+  override the baseline with `AsyncMysqlShim::server_status`. The baseline
+  is added to each response's flags. `SERVER_MORE_RESULTS_EXISTS` and
+  `SERVER_SESSION_STATE_CHANGED` are set per response.
