@@ -122,3 +122,11 @@ preserves the previous empty `0xfe` OK response for all capability settings.
   byte returns 1047, skips the hook, and keeps the connection open.
   A kill payload whose length differs from four bytes
   returns 1047, skips the hook, and keeps the connection open.
+
+## Connection status on the wire
+
+- MySQL greetings, authentication OK packets, and subsequent OK and EOF
+  responses now advertise `SERVER_STATUS_AUTOCOMMIT` by default. Shims can
+  override the baseline with `AsyncMysqlShim::server_status`. The baseline
+  is added to each response's flags. `SERVER_MORE_RESULTS_EXISTS` and
+  `SERVER_SESSION_STATE_CHANGED` are set per response.

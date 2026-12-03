@@ -115,7 +115,8 @@ pub struct OkResponse {
     pub affected_rows: u64,
     /// insert_id in update/insert
     pub last_insert_id: u64,
-    /// StatusFlags associated with this query
+    /// Status flags for this response, combined with the connection baseline.
+    /// These flags cannot clear flags in the baseline.
     pub status_flags: StatusFlags,
     /// Warnings
     pub warnings: u16,
@@ -134,6 +135,13 @@ pub use crate::resultset::{
 pub use crate::value::{decode::to_naive_datetime, ToMysqlValue, Value, ValueInner};
 use crate::{commands::ClientHandshake, packet_reader::PacketReader, packet_writer::PacketWriter};
 
+fn connection_status(mut status: StatusFlags) -> StatusFlags {
+    status.remove(
+        StatusFlags::SERVER_MORE_RESULTS_EXISTS | StatusFlags::SERVER_SESSION_STATE_CHANGED,
+    );
+    status
+}
+
 const SCRAMBLE_SIZE: usize = 20;
 const MYSQL_NATIVE_PASSWORD: &str = "mysql_native_password";
 
@@ -144,6 +152,16 @@ pub trait AsyncMysqlShim<W: Send> {
     ///
     /// Must implement `From<io::Error>` so that transport-level errors can be lifted.
     type Error: From<io::Error>;
+
+    /// Initial connection status advertised in the greeting and included in OK and EOF responses.
+    ///
+    /// The value must stay stable from the greeting through the start of authentication,
+    /// when the response writer captures it. The writer adds the baseline to each
+    /// response's status flags. `SERVER_MORE_RESULTS_EXISTS` and
+    /// `SERVER_SESSION_STATE_CHANGED` are reserved for individual responses.
+    fn server_status(&self) -> StatusFlags {
+        StatusFlags::SERVER_STATUS_AUTOCOMMIT
+    }
 
     /// Server version
     fn version(&self) -> String {
@@ -447,8 +465,9 @@ where
             scramble: shim.salt(),
         };
 
-        AsyncMysqlIntermediary::<B, R, W>::init_before_ssl_with_config(
+        Self::init_before_ssl_with_config_and_status(
             &config,
+            shim.server_status(),
             input_stream,
             output_stream,
             #[cfg(feature = "tls")]
@@ -460,6 +479,31 @@ where
 
     pub async fn init_before_ssl_with_config(
         config: &ServerHandshakeConfig,
+        input_stream: R,
+        output_stream: &mut W,
+        #[cfg(feature = "tls")] tls_conf: &Option<std::sync::Arc<ServerConfig>>,
+    ) -> io::Result<(
+        bool,
+        (ClientHandshake, u8, CapabilityFlags, PacketReader<R>),
+    )> {
+        Self::init_before_ssl_with_config_and_status(
+            config,
+            StatusFlags::SERVER_STATUS_AUTOCOMMIT,
+            input_stream,
+            output_stream,
+            #[cfg(feature = "tls")]
+            tls_conf,
+        )
+        .await
+    }
+
+    /// Send a greeting with explicit status flags when the shim is constructed after the handshake.
+    ///
+    /// The explicit status must match [`AsyncMysqlShim::server_status`] on the shim
+    /// used for authentication. Packet-specific flags are excluded from the greeting.
+    pub async fn init_before_ssl_with_config_and_status(
+        config: &ServerHandshakeConfig,
+        server_status: StatusFlags,
         input_stream: R,
         output_stream: &mut W,
         #[cfg(feature = "tls")] tls_conf: &Option<std::sync::Arc<ServerConfig>>,
@@ -506,7 +550,7 @@ where
         writer.write_all(&server_capabilities_vec[..2])?; // The lower 2 bytes of the Capabilities Flags, 0x42
                                                           // self.writer.write_all(&[0x00, 0x42])?;
         writer.write_all(&[myc::constants::UTF8MB4_GENERAL_CI as u8])?; // utf8mb4_general_ci
-        writer.write_all(&[0x00, 0x00])?; // status_flags
+        writer.write_all(&connection_status(server_status).bits().to_le_bytes())?; // status_flags
         writer.write_all(&server_capabilities_vec[2..4])?; // The upper 2 bytes of the Capabilities Flags
 
         if default_auth_plugin.is_empty() {
@@ -588,6 +632,8 @@ where
         #[cfg(not(feature = "tls"))] handshake: ClientHandshake,
         mut seq: u8,
     ) -> Result<(), B::Error> {
+        self.writer.server_status = connection_status(self.shim.server_status());
+
         #[cfg(feature = "tls")]
         if handshake.capabilities.contains(CapabilityFlags::CLIENT_SSL) {
             let (_seq, hs) = self.reader.next_async().await?.ok_or_else(|| {

@@ -65,7 +65,7 @@ pub(crate) async fn write_eof_packet<W: AsyncWrite + Unpin>(
     s: StatusFlags,
 ) -> io::Result<()> {
     w.write_all(&[0xFE, 0x00, 0x00])?;
-    w.write_u16::<LittleEndian>(s.bits())?;
+    w.write_u16::<LittleEndian>((s | w.server_status).bits())?;
     w.end_packet().await
 }
 
@@ -74,14 +74,15 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
     client_capabilities: CapabilityFlags,
     ok_packet: OkResponse,
 ) -> io::Result<()> {
+    let status = ok_packet.status_flags | w.server_status;
     w.write_u8(ok_packet.header)?; // OK packet type
     w.write_lenenc_int(ok_packet.affected_rows)?;
     w.write_lenenc_int(ok_packet.last_insert_id)?;
     if client_capabilities.contains(CapabilityFlags::CLIENT_PROTOCOL_41) {
-        w.write_u16::<LittleEndian>(ok_packet.status_flags.bits())?;
+        w.write_u16::<LittleEndian>(status.bits())?;
         w.write_u16::<LittleEndian>(ok_packet.warnings)?;
     } else if client_capabilities.contains(CapabilityFlags::CLIENT_TRANSACTIONS) {
-        w.write_u16::<LittleEndian>(ok_packet.status_flags.bits())?;
+        w.write_u16::<LittleEndian>(status.bits())?;
     }
 
     // Only session-tracking clients expect length-encoded info per protocol; otherwise emit raw text.
@@ -99,11 +100,7 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
     }
 
     // Session state info is optional and only sent if flag is set
-    if has_session_track
-        && ok_packet
-            .status_flags
-            .contains(StatusFlags::SERVER_SESSION_STATE_CHANGED)
-    {
+    if has_session_track && status.contains(StatusFlags::SERVER_SESSION_STATE_CHANGED) {
         w.write_lenenc_str(ok_packet.session_state_info.as_bytes())?;
     }
     w.end_packet().await
@@ -414,7 +411,7 @@ mod tests {
         let payload = extract_payload(info, capabilities).await;
 
         let (mut idx, status, warnings) = consume_ok_packet_prefix(&payload);
-        assert_eq!(status, 0);
+        assert_eq!(status, 0x0002);
         assert_eq!(warnings, 0);
 
         let (info_len, consumed) = parse_lenenc_int(&payload[idx..]);
@@ -434,7 +431,7 @@ mod tests {
         let payload = extract_payload(&info, capabilities).await;
 
         let (mut idx, status, warnings) = consume_ok_packet_prefix(&payload);
-        assert_eq!(status, 0);
+        assert_eq!(status, 0x0002);
         assert_eq!(warnings, 0);
 
         let (info_len, consumed) = parse_lenenc_int(&payload[idx..]);
@@ -452,7 +449,7 @@ mod tests {
         let payload = extract_payload("", CapabilityFlags::CLIENT_PROTOCOL_41).await;
 
         let (idx, status, warnings) = consume_ok_packet_prefix(&payload);
-        assert_eq!(status, 0);
+        assert_eq!(status, 0x0002);
         assert_eq!(warnings, 0);
         assert_eq!(
             idx,
@@ -467,7 +464,7 @@ mod tests {
         let payload = extract_payload(info, CapabilityFlags::CLIENT_PROTOCOL_41).await;
 
         let (idx, status, warnings) = consume_ok_packet_prefix(&payload);
-        assert_eq!(status, 0);
+        assert_eq!(status, 0x0002);
         assert_eq!(warnings, 0);
 
         let encoded = &payload[idx..];
@@ -488,7 +485,10 @@ mod tests {
             .expect("ResultSetTerminator packet to parse")
             .into_inner();
         assert_eq!(ok_packet.info_ref(), Some(info.as_bytes()));
-        assert_eq!(ok_packet.status_flags(), StatusFlags::empty());
+        assert_eq!(
+            ok_packet.status_flags(),
+            StatusFlags::SERVER_STATUS_AUTOCOMMIT
+        );
     }
 
     fn column_with(
