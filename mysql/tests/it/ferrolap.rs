@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnType, DisconnectHook,
     ErrorKind, InitWriter, IntermediaryOptions, ListFieldsWriter, ParamParser, ProcessKillWriter,
-    QueryResultWriter, StatementMetaWriter, StatusFlags, U24_MAX,
+    QueryResultWriter, ServerHandshakeConfig, StatementMetaWriter, StatusFlags, U24_MAX,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -627,12 +627,7 @@ where
     let (read, write) = tokio::io::split(server);
     let server = tokio::spawn(AsyncMysqlIntermediary::run_on(shim, read, write));
     let (_, greeting) = read_packet(&mut client).await;
-    let version_end = greeting[1..].iter().position(|&b| b == 0).expect("version") + 1;
-    let status_at = version_end + 1 + 4 + 8 + 1 + 2 + 1;
-    assert_eq!(
-        &greeting[status_at..status_at + 2],
-        &expected_status.to_le_bytes()
-    );
+    assert_greeting_status(&greeting, expected_status);
     let first = handshake_response_with(
         COMMAND_TEST_BASE_CAPS | capabilities,
         "u",
@@ -645,6 +640,54 @@ where
     assert_eq!(payload[0], 0x00, "expected OK, got {payload:?}");
     assert_eq!(&payload[3..5], &expected_status.to_le_bytes());
     (client, server)
+}
+
+fn assert_greeting_status(greeting: &[u8], expected_status: u16) {
+    let version_end = greeting[1..].iter().position(|&b| b == 0).expect("version") + 1;
+    let status_at = version_end + 1 + 4 + 8 + 1 + 2 + 1;
+    assert_eq!(
+        &greeting[status_at..status_at + 2],
+        &expected_status.to_le_bytes()
+    );
+}
+
+#[tokio::test]
+async fn explicit_greeting_status_keeps_upper_byte_and_filters_packet_flags() {
+    let config = ServerHandshakeConfig {
+        version: "5.7.0-test".to_owned(),
+        connection_id: 1,
+        default_auth_plugin: "mysql_native_password".to_owned(),
+        scramble: SHIM_SALT,
+    };
+    let status = StatusFlags::SERVER_STATUS_DB_DROPPED
+        | StatusFlags::SERVER_MORE_RESULTS_EXISTS
+        | StatusFlags::SERVER_SESSION_STATE_CHANGED;
+    let (mut client, server) = tokio::io::duplex(4096);
+    let (read, mut write) = tokio::io::split(server);
+    let client_handshake = async {
+        let (seq, greeting) = read_packet(&mut client).await;
+        assert_eq!(seq, 0);
+        assert_greeting_status(&greeting, 0x0100);
+        let first = handshake_response_with(
+            COMMAND_TEST_BASE_CAPS,
+            "u",
+            "mysql_native_password",
+            &[0x42; 20],
+        );
+        write_packet(&mut client, 1, &first).await;
+    };
+    let (handshake, ()) = tokio::join!(
+        AsyncMysqlIntermediary::<QueryShim, _, _>::init_before_ssl_with_config_and_status(
+            &config,
+            status,
+            read,
+            &mut write,
+            #[cfg(feature = "tls")]
+            &None,
+        ),
+        client_handshake,
+    );
+    assert!(!handshake.unwrap().0);
 }
 
 #[tokio::test]
@@ -670,6 +713,13 @@ async fn server_status_is_used_in_ok_and_eof_result_set_terminators() {
     for (status, expected) in [
         (StatusFlags::SERVER_STATUS_AUTOCOMMIT, 2),
         (StatusFlags::empty(), 0),
+        (StatusFlags::SERVER_STATUS_DB_DROPPED, 0x0100),
+        (
+            StatusFlags::SERVER_STATUS_AUTOCOMMIT
+                | StatusFlags::SERVER_MORE_RESULTS_EXISTS
+                | StatusFlags::SERVER_SESSION_STATE_CHANGED,
+            2,
+        ),
     ] {
         for capabilities in [0, CLIENT_DEPRECATE_EOF] {
             let shim = QueryShim {
@@ -678,12 +728,15 @@ async fn server_status_is_used_in_ok_and_eof_result_set_terminators() {
                 field_list_calls: Arc::default(),
             };
             let (mut client, server) =
-                connect_duplex_client_with_status(shim, capabilities, u16::from(expected)).await;
-            write_packet(&mut client, 0, b"\x03DO 1").await;
-            assert_eq!(
-                read_packet(&mut client).await,
-                (1, vec![0, 0, 0, expected, 0, 0, 0])
-            );
+                connect_duplex_client_with_status(shim, capabilities, expected).await;
+            let [status_lo, status_hi] = expected.to_le_bytes();
+            for command in [b"\x03DO 1".as_slice(), b"\x0e"] {
+                write_packet(&mut client, 0, command).await;
+                assert_eq!(
+                    read_packet(&mut client).await,
+                    (1, vec![0, 0, 0, status_lo, status_hi, 0, 0])
+                );
+            }
 
             write_packet(&mut client, 0, b"\x0a").await;
             assert_eq!(read_packet(&mut client).await, (1, vec![1]));
@@ -692,18 +745,18 @@ async fn server_status_is_used_in_ok_and_eof_result_set_terminators() {
             if capabilities == 0 {
                 assert_eq!(
                     read_packet(&mut client).await,
-                    (3, vec![0xfe, 0, 0, expected, 0])
+                    (3, vec![0xfe, 0, 0, status_lo, status_hi])
                 );
                 assert_eq!(read_packet(&mut client).await.0, 4);
                 assert_eq!(
                     read_packet(&mut client).await,
-                    (5, vec![0xfe, 0, 0, expected, 0])
+                    (5, vec![0xfe, 0, 0, status_lo, status_hi])
                 );
             } else {
                 assert_eq!(read_packet(&mut client).await.0, 3);
                 assert_eq!(
                     read_packet(&mut client).await,
-                    (4, vec![0xfe, 0, 0, expected, 0, 0, 0])
+                    (4, vec![0xfe, 0, 0, status_lo, status_hi, 0, 0])
                 );
             }
             write_packet(&mut client, 0, b"\x01").await;
