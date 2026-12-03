@@ -258,13 +258,6 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
     }
 }
 
-pub fn fullpacket(i: NomBytes) -> nom::IResult<NomBytes, (u8, NomBytes)> {
-    let (i, _) = nom::bytes::complete::tag(&[0xff, 0xff, 0xff][..])(i)?;
-    let (i, seq) = nom::bytes::complete::take(1u8)(i)?;
-    let (i, bytes) = nom::bytes::complete::take(U24_MAX)(i)?;
-    Ok((i, (seq.as_ref()[0], bytes)))
-}
-
 pub fn onepacket(i: NomBytes) -> nom::IResult<NomBytes, (u8, NomBytes)> {
     let (i, length) = nom::number::complete::le_u24(i)?;
     let (i, seq) = nom::bytes::complete::take(1u8)(i)?;
@@ -401,42 +394,36 @@ impl Deref for Packet<'_> {
 }
 
 // note that for small packet, this function is zero-copy, but for packet >= 2^24 it currently copy stuff, this await further optimization
-pub(crate) fn packet<'a>(i: NomBytes) -> nom::IResult<NomBytes, (u8, Packet<'a>)> {
-    nom::combinator::map(
-        nom::sequence::pair(
-            nom::multi::fold_many0(
-                fullpacket,
-                || (0u8, None),
-                |(seq, pkt): (_, Option<BytesMut>), (nseq, p)| {
-                    let pkt = if let Some(mut pkt) = pkt {
-                        assert_eq!(nseq, seq.wrapping_add(1));
-                        pkt.extend_from_slice(p.as_ref());
-                        Some(pkt)
-                    } else {
-                        // TODO: avoid copy
-                        Some(BytesMut::from(p.0))
-                    };
-                    (nseq, pkt)
-                },
-            ),
-            nom::combinator::opt(onepacket),
-        ),
-        move |((full_seq, full_pkt), last)| match (full_pkt, last) {
-            (Some(mut full_pkt), Some((last_seq, last_pkt))) => {
-                assert_eq!(last_seq, full_seq.wrapping_add(1));
-                full_pkt.extend_from_slice(last_pkt.as_ref());
-                let final_pkt = full_pkt.freeze();
-                Ok((last_seq, Packet::from_bytes(final_pkt)))
+pub(crate) fn packet<'a>(mut i: NomBytes) -> nom::IResult<NomBytes, (u8, Packet<'a>)> {
+    use nom::InputTake;
+
+    let mut assembled = BytesMut::new();
+    let mut expected_seq = None;
+    loop {
+        let (rest, (seq, chunk)) = match onepacket(i.clone()) {
+            Err(nom::Err::Error(_)) => return Err(nom::Err::Incomplete(Needed::Unknown)),
+            result => result?,
+        };
+        if let Some(expected_seq) = expected_seq {
+            if seq != expected_seq {
+                return Err(nom::Err::Failure(nom::error::Error::new(
+                    i.take(4),
+                    nom::error::ErrorKind::Verify,
+                )));
             }
-            (None, Some((last_seq, last_pkt))) => Ok((last_seq, Packet::from_bytes(last_pkt.0))),
-            // TODO: might know length
-            (_, None) => Err(nom::Err::Incomplete(Needed::Unknown)),
-        },
-    )(i)
-    .map(|(rest, parsed)| match parsed {
-        Ok(parsed) => Ok((rest, parsed)),
-        Err(e) => Err(e),
-    })?
+            assembled.extend_from_slice(chunk.as_ref());
+            if chunk.len() < U24_MAX {
+                return Ok((rest, (seq, Packet::from_bytes(assembled.freeze()))));
+            }
+        } else {
+            if chunk.len() < U24_MAX {
+                return Ok((rest, (seq, Packet::from_bytes(chunk.0))));
+            }
+            assembled = BytesMut::from(chunk.0);
+        }
+        expected_seq = Some(seq.wrapping_add(1));
+        i = rest;
+    }
 }
 
 #[cfg(test)]
@@ -477,6 +464,19 @@ mod test {
         assert_eq!(seq, 0);
         assert_eq!(payload.len(), U24_MAX);
         assert_eq!(&payload[..7], b"\x18\x01\0\0\0\0\0");
+    }
+
+    #[tokio::test]
+    async fn full_chunk_rejects_short_packet_with_wrong_sequence() {
+        let mut wire = vec![0xff, 0xff, 0xff, 0];
+        wire.resize(U24_MAX + 4, 0);
+        wire.extend_from_slice(&[1, 0, 0, 0, 0x0e]);
+
+        let mut reader = PacketReader::new(wire.as_slice());
+        assert!(matches!(
+            reader.next_async().await,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData
+        ));
     }
 
     #[tokio::test]

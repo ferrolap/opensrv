@@ -563,7 +563,7 @@ where
             })?
             .1;
 
-        writer.set_seq(seq + 1);
+        writer.set_seq(seq.wrapping_add(1));
 
         #[cfg(not(feature = "tls"))]
         if handshake.capabilities.contains(CapabilityFlags::CLIENT_SSL) {
@@ -626,7 +626,7 @@ where
                 })?
                 .1;
 
-            self.writer.set_seq(seq + 1);
+            self.writer.set_seq(seq.wrapping_add(1));
         }
 
         let scramble = self.shim.salt();
@@ -667,7 +667,7 @@ where
                 if !auth_plugin_expect.is_empty() && client_plugin != auth_plugin_expect.as_bytes()
                 {
                     auth_response.clear();
-                    self.writer.set_seq(seq + 1);
+                    self.writer.set_seq(seq.wrapping_add(1));
                     self.writer.write_all(&[0xfe])?;
                     self.writer.write_all(auth_plugin_expect.as_bytes())?;
                     self.writer.write_all(&[0x00])?;
@@ -691,7 +691,7 @@ where
                     }
                 }
 
-                self.writer.set_seq(seq + 1);
+                self.writer.set_seq(seq.wrapping_add(1));
 
                 if !self
                     .shim

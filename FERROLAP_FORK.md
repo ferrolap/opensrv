@@ -96,9 +96,11 @@ preserves the previous empty `0xfe` OK response for all capability settings.
 
 - After a `0xFFFFFF`-byte chunk, `PacketReader` waits for a short or empty
   continuation packet to complete the logical message and returns that
-  final packet's sequence ID.
+  final packet's sequence ID. A continuation with an unexpected sequence ID
+  causes a framing error and closes the connection.
 - Sequence IDs wrap from 255 to 0 when assembling an incoming multi-packet
-  message and when setting the first response sequence ID.
+  message and when setting the first response sequence ID, including for
+  handshake and authentication responses.
 - `PacketWriter` ends every logical message whose payload is a positive
   multiple of 16,777,215 bytes with a zero-length continuation packet.
   The continuation uses the next sequence ID.

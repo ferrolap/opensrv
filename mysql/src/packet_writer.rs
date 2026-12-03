@@ -181,6 +181,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_full_chunks_wrap_empty_continuation_sequence() {
+        assert_chunks(2 * U24_MAX, &[(U24_MAX, 254), (U24_MAX, 255), (0, 0)]).await;
+    }
+
+    #[tokio::test]
     async fn full_chunk_then_short_chunk_needs_no_empty_continuation() {
         assert_chunks(U24_MAX + 1, &[(U24_MAX, 254), (1, 255)]).await;
     }
