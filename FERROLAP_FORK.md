@@ -94,6 +94,11 @@ preserves the previous empty `0xfe` OK response for all capability settings.
 
 ## Packet framing and command dispatch
 
+- After a `0xFFFFFF`-byte chunk, `PacketReader` waits for a short or empty
+  continuation packet to complete the logical message and returns that
+  final packet's sequence ID.
+- Sequence IDs wrap from 255 to 0 when assembling an incoming multi-packet
+  message and when setting the first response sequence ID.
 - `PacketWriter` ends every logical message whose payload is a positive
   multiple of 16,777,215 bytes with a zero-length continuation packet.
   The continuation uses the next sequence ID.
@@ -111,5 +116,7 @@ preserves the previous empty `0xfe` OK response for all capability settings.
   and a `ProcessKillWriter` for an OK or ERR packet, such as
   `ER_NO_SUCH_THREAD` (1094 / HY000, `Unknown thread id: <id>`).
   Overrides must send a response. The default hooks return 1047 and keep the
-  connection open. A kill payload whose length differs from four bytes
+  connection open. `COM_PROCESS_INFO` with trailing bytes after the command
+  byte returns 1047, skips the hook, and keeps the connection open.
+  A kill payload whose length differs from four bytes
   returns 1047, skips the hook, and keeps the connection open.

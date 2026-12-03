@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnType, DisconnectHook,
     ErrorKind, InitWriter, IntermediaryOptions, ListFieldsWriter, ParamParser, ProcessKillWriter,
-    QueryResultWriter, StatementMetaWriter,
+    QueryResultWriter, StatementMetaWriter, U24_MAX,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -756,11 +756,15 @@ async fn assert_field_list_rejected(payload: &[u8]) {
 
 async fn assert_unknown_command_then_ping(stream: &mut DuplexStream, command: &[u8]) {
     write_packet(stream, 0, command).await;
+    assert_error_then_ping(stream, 1).await;
+}
+
+async fn assert_error_then_ping(stream: &mut DuplexStream, error_seq: u8) {
     write_packet(stream, 0, b"\x0e").await;
     let (seq, err) = read_packet(stream).await;
     assert_eq!(
         (seq, err.as_slice()),
-        (1, b"\xff\x17\x04#08S01Unknown command".as_slice())
+        (error_seq, b"\xff\x17\x04#08S01Unknown command".as_slice())
     );
     let (seq, ok) = read_packet(stream).await;
     assert_eq!((seq, ok.as_slice()), (1, &[0; 7][..]));
@@ -799,6 +803,36 @@ async fn long_data_for_known_statement_returns_1047_and_keeps_connection_open() 
 
     assert_unknown_command_then_ping(&mut stream, b"\x18\x01\0\0\0\0\0value").await;
     write_packet(&mut stream, 0, b"\x01").await;
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn full_long_data_waits_for_empty_continuation() {
+    let (mut stream, server) = connect_duplex_client(
+        Shim {
+            calls: Arc::default(),
+        },
+        0,
+    )
+    .await;
+    let mut payload = vec![0; U24_MAX];
+    payload[..7].copy_from_slice(b"\x18\x01\0\0\0\0\0");
+    write_packet(&mut stream, 254, &payload).await;
+
+    // Give the server a chance to consume the full chunk before sending its terminator.
+    let early_reply =
+        tokio::time::timeout(std::time::Duration::from_millis(50), stream.read_u8()).await;
+    assert!(
+        early_reply.is_err(),
+        "unexpected early reply: {early_reply:?}"
+    );
+
+    write_packet(&mut stream, 255, b"").await;
+    assert_error_then_ping(&mut stream, 0).await;
+    write_packet(&mut stream, 0, b"\x01").await;
+    let mut remaining = Vec::new();
+    stream.read_to_end(&mut remaining).await.unwrap();
+    assert!(remaining.is_empty());
     server.await.unwrap().unwrap();
 }
 
@@ -855,6 +889,10 @@ async fn process_hooks_dispatch_and_send_responses() {
         read_packet(&mut stream).await,
         (1, b"\xff\x46\x04#HY000Unknown thread id: 7".to_vec())
     );
+
+    assert_unknown_command_then_ping(&mut stream, b"\x0a\0").await;
+    write_packet(&mut stream, 255, b"\x0c").await;
+    assert_error_then_ping(&mut stream, 0).await;
 
     for malformed in [
         b"\x0c".as_slice(),

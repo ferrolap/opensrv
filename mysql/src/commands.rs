@@ -224,9 +224,10 @@ pub fn parse(i: &[u8]) -> nom::IResult<&[u8], Command<'_>> {
             preceded(tag(&[CommandByte::COM_STMT_SEND_LONG_DATA as u8]), rest),
             |_| Command::SendLongData,
         ),
-        map(tag(&[CommandByte::COM_PROCESS_INFO as u8]), |_| {
-            Command::ProcessInfo
-        }),
+        map(
+            all_consuming(tag(&[CommandByte::COM_PROCESS_INFO as u8])),
+            |_| Command::ProcessInfo,
+        ),
         map(
             preceded(
                 tag(&[CommandByte::COM_PROCESS_KILL as u8]),

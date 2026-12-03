@@ -406,10 +406,10 @@ pub(crate) fn packet<'a>(i: NomBytes) -> nom::IResult<NomBytes, (u8, Packet<'a>)
         nom::sequence::pair(
             nom::multi::fold_many0(
                 fullpacket,
-                || (0, None),
+                || (0u8, None),
                 |(seq, pkt): (_, Option<BytesMut>), (nseq, p)| {
                     let pkt = if let Some(mut pkt) = pkt {
-                        assert_eq!(nseq, seq + 1);
+                        assert_eq!(nseq, seq.wrapping_add(1));
                         pkt.extend_from_slice(p.as_ref());
                         Some(pkt)
                     } else {
@@ -423,15 +423,14 @@ pub(crate) fn packet<'a>(i: NomBytes) -> nom::IResult<NomBytes, (u8, Packet<'a>)
         ),
         move |((full_seq, full_pkt), last)| match (full_pkt, last) {
             (Some(mut full_pkt), Some((last_seq, last_pkt))) => {
-                assert_eq!(last_seq, full_seq + 1);
+                assert_eq!(last_seq, full_seq.wrapping_add(1));
                 full_pkt.extend_from_slice(last_pkt.as_ref());
                 let final_pkt = full_pkt.freeze();
                 Ok((last_seq, Packet::from_bytes(final_pkt)))
             }
-            (Some(full_pkt), None) => Ok((full_seq, Packet::from_bytes(full_pkt.freeze()))),
             (None, Some((last_seq, last_pkt))) => Ok((last_seq, Packet::from_bytes(last_pkt.0))),
             // TODO: might know length
-            (None, None) => Err(nom::Err::Incomplete(Needed::Unknown)),
+            (_, None) => Err(nom::Err::Incomplete(Needed::Unknown)),
         },
     )(i)
     .map(|(rest, parsed)| match parsed {
@@ -449,21 +448,35 @@ mod test {
     fn mock_packet(mut data: bytes::Bytes, start_seq: u8) -> bytes::Bytes {
         let mut buf = BytesMut::new();
         let mut seq = start_seq;
-        while data.len() > U24_MAX {
+        while data.len() >= U24_MAX {
             buf.extend_from_slice(&[0xff, 0xff, 0xff]);
             buf.put_u8(seq);
             buf.put(&data[0..U24_MAX]);
             data.advance(U24_MAX);
-            seq += 1;
+            seq = seq.wrapping_add(1);
         }
-        if !data.is_empty() {
-            let le_u64: [u8; 8] = data.len().to_le_bytes();
-            let le_u24 = &le_u64[0..3];
-            buf.extend_from_slice(le_u24);
-            buf.put_u8(seq);
-            buf.put(data);
-        }
+        buf.extend_from_slice(&data.len().to_le_bytes()[..3]);
+        buf.put_u8(seq);
+        buf.put(data);
         buf.freeze()
+    }
+
+    #[test]
+    fn full_long_data_is_incomplete_without_terminator() {
+        let mut data = vec![0; U24_MAX];
+        data[..7].copy_from_slice(b"\x18\x01\0\0\0\0\0");
+        let wire = mock_packet(data.into(), u8::MAX);
+        let full_chunk = wire.slice(..U24_MAX + 4);
+        assert!(matches!(
+            packet(full_chunk.into()),
+            Err(nom::Err::Incomplete(_))
+        ));
+
+        let (rest, (seq, payload)) = packet(wire.into()).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(seq, 0);
+        assert_eq!(payload.len(), U24_MAX);
+        assert_eq!(&payload[..7], b"\x18\x01\0\0\0\0\0");
     }
 
     #[tokio::test]
@@ -500,35 +513,21 @@ mod test {
             U24_MAX * 2 + 4,
             U24_MAX * 2 + 4 + 1,
         ];
+        let start_seq = u8::MAX;
         for input_size in testcases {
-            let large_data = bytes::Bytes::from(vec![0; input_size]);
-            let packet = mock_packet(large_data, 0);
-            let mut reader = PacketReader::new(packet.reader());
-            let mut last_seq = 0;
-            let mut total_size = 0;
-            while let Some((seq, packet)) = reader.next().unwrap() {
-                if seq != 0 {
-                    assert!(seq > last_seq);
-                }
-                total_size += packet.len();
-                last_seq = seq;
-            }
-            assert_eq!(total_size, input_size);
-        }
-        for input_size in testcases {
-            let large_data = bytes::Bytes::from(vec![0; input_size]);
-            let packet = mock_packet(large_data, 0);
-            let mut reader = PacketReader::new(packet.as_ref());
-            let mut last_seq = 0;
-            let mut total_size = 0;
-            while let Some((seq, packet)) = reader.next_async().await.unwrap() {
-                if seq != 0 {
-                    assert!(seq > last_seq);
-                }
-                total_size += packet.len();
-                last_seq = seq;
-            }
-            assert_eq!(total_size, input_size);
+            let data = bytes::Bytes::from(vec![0; input_size]);
+            let wire = mock_packet(data, start_seq);
+            let expected_seq = start_seq.wrapping_add((input_size / U24_MAX) as u8);
+
+            let mut reader = PacketReader::new(wire.clone().reader());
+            let (seq, packet) = reader.next().unwrap().unwrap();
+            assert_eq!((seq, packet.len()), (expected_seq, input_size));
+            assert!(reader.next().unwrap().is_none());
+
+            let mut reader = PacketReader::new(wire.as_ref());
+            let (seq, packet) = reader.next_async().await.unwrap().unwrap();
+            assert_eq!((seq, packet.len()), (expected_seq, input_size));
+            assert!(reader.next_async().await.unwrap().is_none());
         }
     }
 }
