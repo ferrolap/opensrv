@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnType, DisconnectHook,
     ErrorKind, InitWriter, IntermediaryOptions, ListFieldsWriter, ParamParser, ProcessKillWriter,
-    QueryResultWriter, StatementMetaWriter, U24_MAX,
+    QueryResultWriter, StatementMetaWriter, StatusFlags, U24_MAX,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -408,6 +408,7 @@ async fn greeting_advertises_transaction_and_multi_statement_capabilities() {
 type FieldListCalls = Arc<Mutex<Vec<(String, String)>>>;
 
 struct QueryShim {
+    server_status: StatusFlags,
     caps: Arc<Mutex<Option<CapabilityFlags>>>,
     field_list_calls: FieldListCalls,
 }
@@ -415,6 +416,10 @@ struct QueryShim {
 #[async_trait]
 impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for QueryShim {
     type Error = io::Error;
+
+    fn server_status(&self) -> StatusFlags {
+        self.server_status
+    }
 
     fn salt(&self) -> [u8; 20] {
         SHIM_SALT
@@ -549,6 +554,7 @@ async fn start_query_shim() -> (u16, Arc<Mutex<Option<CapabilityFlags>>>) {
         let (read, write) = stream.into_split();
         let _ = AsyncMysqlIntermediary::run_on(
             QueryShim {
+                server_status: StatusFlags::SERVER_STATUS_AUTOCOMMIT,
                 caps: shim_caps,
                 field_list_calls: Arc::default(),
             },
@@ -596,8 +602,8 @@ async fn query_result_writer_exposes_client_capabilities() {
 
 const COMMAND_TEST_BASE_CAPS: u32 =
     CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
-const FIELD_LIST_EOF: &[u8] = &[0xfe, 0, 0, 0, 0];
-const FIELD_LIST_OK: &[u8] = &[0xfe, 0, 0, 0, 0, 0, 0];
+const FIELD_LIST_EOF: &[u8] = &[0xfe, 0, 0, 2, 0];
+const FIELD_LIST_OK: &[u8] = &[0xfe, 0, 0, 2, 0, 0, 0];
 
 async fn connect_duplex_client<B>(
     shim: B,
@@ -606,10 +612,27 @@ async fn connect_duplex_client<B>(
 where
     B: AsyncMysqlShim<WriteHalf<DuplexStream>, Error = io::Error> + Send + Sync + 'static,
 {
+    connect_duplex_client_with_status(shim, capabilities, 0x0002).await
+}
+
+async fn connect_duplex_client_with_status<B>(
+    shim: B,
+    capabilities: u32,
+    expected_status: u16,
+) -> (DuplexStream, tokio::task::JoinHandle<io::Result<()>>)
+where
+    B: AsyncMysqlShim<WriteHalf<DuplexStream>, Error = io::Error> + Send + Sync + 'static,
+{
     let (mut client, server) = tokio::io::duplex(4096);
     let (read, write) = tokio::io::split(server);
     let server = tokio::spawn(AsyncMysqlIntermediary::run_on(shim, read, write));
-    let _greeting = read_packet(&mut client).await;
+    let (_, greeting) = read_packet(&mut client).await;
+    let version_end = greeting[1..].iter().position(|&b| b == 0).expect("version") + 1;
+    let status_at = version_end + 1 + 4 + 8 + 1 + 2 + 1;
+    assert_eq!(
+        &greeting[status_at..status_at + 2],
+        &expected_status.to_le_bytes()
+    );
     let first = handshake_response_with(
         COMMAND_TEST_BASE_CAPS | capabilities,
         "u",
@@ -620,7 +643,73 @@ where
     let (seq, payload) = read_packet(&mut client).await;
     assert_eq!(seq, 2);
     assert_eq!(payload[0], 0x00, "expected OK, got {payload:?}");
+    assert_eq!(&payload[3..5], &expected_status.to_le_bytes());
     (client, server)
+}
+
+#[tokio::test]
+async fn default_server_status_is_advertised_in_greeting_auth_and_query_ok() {
+    let (mut client, server) = connect_duplex_client(
+        Shim {
+            calls: Arc::default(),
+        },
+        0,
+    )
+    .await;
+    write_packet(&mut client, 0, b"\x03DO 1").await;
+    assert_eq!(
+        read_packet(&mut client).await,
+        (1, vec![0, 0, 0, 2, 0, 0, 0])
+    );
+    write_packet(&mut client, 0, b"\x01").await;
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn server_status_is_used_in_ok_and_eof_result_set_terminators() {
+    for (status, expected) in [
+        (StatusFlags::SERVER_STATUS_AUTOCOMMIT, 2),
+        (StatusFlags::empty(), 0),
+    ] {
+        for capabilities in [0, CLIENT_DEPRECATE_EOF] {
+            let shim = QueryShim {
+                server_status: status,
+                caps: Arc::default(),
+                field_list_calls: Arc::default(),
+            };
+            let (mut client, server) =
+                connect_duplex_client_with_status(shim, capabilities, u16::from(expected)).await;
+            write_packet(&mut client, 0, b"\x03DO 1").await;
+            assert_eq!(
+                read_packet(&mut client).await,
+                (1, vec![0, 0, 0, expected, 0, 0, 0])
+            );
+
+            write_packet(&mut client, 0, b"\x0a").await;
+            assert_eq!(read_packet(&mut client).await, (1, vec![1]));
+            let (seq, _) = read_packet(&mut client).await;
+            assert_eq!(seq, 2);
+            if capabilities == 0 {
+                assert_eq!(
+                    read_packet(&mut client).await,
+                    (3, vec![0xfe, 0, 0, expected, 0])
+                );
+                assert_eq!(read_packet(&mut client).await.0, 4);
+                assert_eq!(
+                    read_packet(&mut client).await,
+                    (5, vec![0xfe, 0, 0, expected, 0])
+                );
+            } else {
+                assert_eq!(read_packet(&mut client).await.0, 3);
+                assert_eq!(
+                    read_packet(&mut client).await,
+                    (4, vec![0xfe, 0, 0, expected, 0, 0, 0])
+                );
+            }
+            write_packet(&mut client, 0, b"\x01").await;
+            server.await.unwrap().unwrap();
+        }
+    }
 }
 
 fn assert_field_list_column(
@@ -649,6 +738,7 @@ async fn field_list_sends_columns_and_negotiated_terminator() {
         let calls = FieldListCalls::default();
         let (mut stream, server) = connect_duplex_client(
             QueryShim {
+                server_status: StatusFlags::SERVER_STATUS_AUTOCOMMIT,
                 caps: Arc::default(),
                 field_list_calls: Arc::clone(&calls),
             },
@@ -741,6 +831,7 @@ async fn assert_field_list_rejected(payload: &[u8]) {
     let calls = FieldListCalls::default();
     let (mut stream, server) = connect_duplex_client(
         QueryShim {
+            server_status: StatusFlags::SERVER_STATUS_AUTOCOMMIT,
             caps: Arc::default(),
             field_list_calls: Arc::clone(&calls),
         },
@@ -767,7 +858,7 @@ async fn assert_error_then_ping(stream: &mut DuplexStream, error_seq: u8) {
         (error_seq, b"\xff\x17\x04#08S01Unknown command".as_slice())
     );
     let (seq, ok) = read_packet(stream).await;
-    assert_eq!((seq, ok.as_slice()), (1, &[0; 7][..]));
+    assert_eq!((seq, ok.as_slice()), (1, &[0, 0, 0, 2, 0, 0, 0][..]));
 }
 
 #[tokio::test]
@@ -855,6 +946,7 @@ async fn default_process_hooks_return_1047_and_keep_connection_open() {
 async fn process_hooks_dispatch_and_send_responses() {
     let (mut stream, server) = connect_duplex_client(
         QueryShim {
+            server_status: StatusFlags::SERVER_STATUS_AUTOCOMMIT,
             caps: Arc::default(),
             field_list_calls: Arc::default(),
         },
@@ -883,7 +975,10 @@ async fn process_hooks_dispatch_and_send_responses() {
     assert_eq!(read_packet(&mut stream).await, (5, FIELD_LIST_EOF.to_vec()));
 
     write_packet(&mut stream, 0, b"\x0c\x04\x03\x02\x01").await;
-    assert_eq!(read_packet(&mut stream).await, (1, vec![0; 7]));
+    assert_eq!(
+        read_packet(&mut stream).await,
+        (1, vec![0, 0, 0, 2, 0, 0, 0])
+    );
     write_packet(&mut stream, 0, b"\x0c\x07\0\0\0").await;
     assert_eq!(
         read_packet(&mut stream).await,
@@ -1021,14 +1116,14 @@ async fn flush_pending_more_sends_the_previous_terminator_immediately() {
     assert_eq!(ok1[0], 0x00);
     assert_eq!(ok1[1], 1, "affected rows of the first result");
     let status = u16::from_le_bytes([ok1[3], ok1[4]]);
-    assert_ne!(status & 0x0008, 0, "SERVER_MORE_RESULTS_EXISTS");
+    assert_eq!(status, 0x000a, "AUTOCOMMIT and MORE_RESULTS_EXISTS");
 
     release.notify_one();
     let (_seq, ok2) = read_packet(&mut stream).await;
     assert_eq!(ok2[0], 0x00);
     assert_eq!(ok2[1], 2);
     let status = u16::from_le_bytes([ok2[3], ok2[4]]);
-    assert_eq!(status & 0x0008, 0);
+    assert_eq!(status, 0x0002, "AUTOCOMMIT");
 }
 
 /// `slow` waits until either the disconnect hook or the test releases it and

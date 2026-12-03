@@ -145,6 +145,12 @@ pub trait AsyncMysqlShim<W: Send> {
     /// Must implement `From<io::Error>` so that transport-level errors can be lifted.
     type Error: From<io::Error>;
 
+    /// Initial connection status advertised in the greeting and included in OK and EOF responses.
+    /// The response writer captures this value at the start of authentication.
+    fn server_status(&self) -> StatusFlags {
+        StatusFlags::SERVER_STATUS_AUTOCOMMIT
+    }
+
     /// Server version
     fn version(&self) -> String {
         // 5.1.10 because that's what Ruby's ActiveRecord requires
@@ -447,8 +453,9 @@ where
             scramble: shim.salt(),
         };
 
-        AsyncMysqlIntermediary::<B, R, W>::init_before_ssl_with_config(
+        Self::init_before_ssl_with_config_and_status(
             &config,
+            shim.server_status(),
             input_stream,
             output_stream,
             #[cfg(feature = "tls")]
@@ -460,6 +467,28 @@ where
 
     pub async fn init_before_ssl_with_config(
         config: &ServerHandshakeConfig,
+        input_stream: R,
+        output_stream: &mut W,
+        #[cfg(feature = "tls")] tls_conf: &Option<std::sync::Arc<ServerConfig>>,
+    ) -> io::Result<(
+        bool,
+        (ClientHandshake, u8, CapabilityFlags, PacketReader<R>),
+    )> {
+        Self::init_before_ssl_with_config_and_status(
+            config,
+            StatusFlags::SERVER_STATUS_AUTOCOMMIT,
+            input_stream,
+            output_stream,
+            #[cfg(feature = "tls")]
+            tls_conf,
+        )
+        .await
+    }
+
+    /// Send a greeting with explicit status flags when the shim is constructed after the handshake.
+    pub async fn init_before_ssl_with_config_and_status(
+        config: &ServerHandshakeConfig,
+        server_status: StatusFlags,
         input_stream: R,
         output_stream: &mut W,
         #[cfg(feature = "tls")] tls_conf: &Option<std::sync::Arc<ServerConfig>>,
@@ -506,7 +535,7 @@ where
         writer.write_all(&server_capabilities_vec[..2])?; // The lower 2 bytes of the Capabilities Flags, 0x42
                                                           // self.writer.write_all(&[0x00, 0x42])?;
         writer.write_all(&[myc::constants::UTF8MB4_GENERAL_CI as u8])?; // utf8mb4_general_ci
-        writer.write_all(&[0x00, 0x00])?; // status_flags
+        writer.write_all(&server_status.bits().to_le_bytes())?; // status_flags
         writer.write_all(&server_capabilities_vec[2..4])?; // The upper 2 bytes of the Capabilities Flags
 
         if default_auth_plugin.is_empty() {
@@ -588,6 +617,8 @@ where
         #[cfg(not(feature = "tls"))] handshake: ClientHandshake,
         mut seq: u8,
     ) -> Result<(), B::Error> {
+        self.writer.server_status = self.shim.server_status();
+
         #[cfg(feature = "tls")]
         if handshake.capabilities.contains(CapabilityFlags::CLIENT_SSL) {
             let (_seq, hs) = self.reader.next_async().await?.ok_or_else(|| {

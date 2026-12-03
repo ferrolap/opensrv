@@ -111,7 +111,7 @@ async fn ok_packet_info_lenenc_when_session_track() {
 
     let (mut idx, header, status, warnings) = consume_ok_prefix(&payload);
     assert_eq!(header, 0x00);
-    assert_eq!(status, 0);
+    assert_eq!(status, 0x0002);
     assert_eq!(warnings, 0);
 
     let (info_len, consumed) = parse_lenenc_int(&payload[idx..]);
@@ -134,7 +134,7 @@ async fn ok_packet_info_lenenc_when_deprecate_eof() {
 
     let (mut idx, header, status, warnings) = consume_ok_prefix(&payload);
     assert_eq!(header, 0x00);
-    assert_eq!(status, 0);
+    assert_eq!(status, 0x0002);
     assert_eq!(warnings, 0);
 
     let (info_len, consumed) = parse_lenenc_int(&payload[idx..]);
@@ -152,7 +152,7 @@ async fn ok_packet_info_lenenc_when_header_fe() {
 
     let (mut idx, header, status, warnings) = consume_ok_prefix(&payload);
     assert_eq!(header, 0xfe);
-    assert_eq!(status, 0);
+    assert_eq!(status, 0x0002);
     assert_eq!(warnings, 0);
 
     let (info_len, consumed) = parse_lenenc_int(&payload[idx..]);
@@ -170,7 +170,7 @@ async fn ok_packet_info_plain_when_no_flags() {
 
     let (idx, header, status, warnings) = consume_ok_prefix(&payload);
     assert_eq!(header, 0x00);
-    assert_eq!(status, 0);
+    assert_eq!(status, 0x0002);
     assert_eq!(warnings, 0);
 
     let encoded = &payload[idx..];
@@ -189,7 +189,7 @@ async fn ok_packet_info_extended_lenenc_with_flags() {
 
     let (mut idx, header, status, warnings) = consume_ok_prefix(&payload);
     assert_eq!(header, 0x00);
-    assert_eq!(status, 0);
+    assert_eq!(status, 0x0002);
     assert_eq!(warnings, 0);
 
     let (info_len, consumed) = parse_lenenc_int(&payload[idx..]);

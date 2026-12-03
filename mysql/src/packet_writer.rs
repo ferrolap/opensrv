@@ -17,7 +17,7 @@ use std::io;
 use std::io::prelude::*;
 use std::io::IoSlice;
 
-use crate::U24_MAX;
+use crate::{StatusFlags, U24_MAX};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// The writer of mysql packet.
@@ -27,6 +27,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 pub struct PacketWriter<W> {
     packet_builder: PacketBuilder,
     output_stream: W,
+    pub(crate) server_status: StatusFlags,
 }
 
 // exports the internal builder as sync Write
@@ -45,6 +46,7 @@ impl<W> PacketWriter<W> {
         Self {
             packet_builder: PacketBuilder::new(),
             output_stream,
+            server_status: StatusFlags::SERVER_STATUS_AUTOCOMMIT,
         }
     }
     pub fn set_seq(&mut self, seq: u8) {
