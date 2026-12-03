@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnType, DisconnectHook,
-    ErrorKind, InitWriter, IntermediaryOptions, ListFieldsWriter, ParamParser, QueryResultWriter,
-    StatementMetaWriter,
+    ErrorKind, InitWriter, IntermediaryOptions, ListFieldsWriter, ParamParser, ProcessKillWriter,
+    QueryResultWriter, StatementMetaWriter, U24_MAX,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -258,25 +258,19 @@ async fn auth_switch_still_follows_the_upstream_rule() {
 
 #[tokio::test]
 async fn unrecognized_commands_are_1047_not_ok() {
-    let (port, _) = start().await;
-    let (mut stream, payload) = login(port, &[0x42; 20]).await;
-    assert_eq!(payload[0], 0x00);
-    // COM_PROCESS_KILL, COM_CHANGE_USER, COM_RESET_CONNECTION, then an unknown byte.
-    for command in [
-        vec![0x0c, 1, 0, 0, 0],
-        vec![0x11, b'r', 0],
-        vec![0x1f],
-        vec![0xee],
-    ] {
-        write_packet(&mut stream, 0, &command).await;
-        let (seq, payload) = read_packet(&mut stream).await;
-        assert_eq!(seq, 1);
-        assert_eq!(errno(&payload), (1047, "08S01".to_owned()), "{command:?}");
+    let (mut stream, server) = connect_duplex_client(
+        Shim {
+            calls: Arc::default(),
+        },
+        0,
+    )
+    .await;
+    // COM_CHANGE_USER, COM_RESET_CONNECTION, then an unknown byte.
+    for command in [b"\x11r\0".as_slice(), b"\x1f", b"\xee"] {
+        assert_unknown_command_then_ping(&mut stream, command).await;
     }
-    // The connection stays usable.
-    write_packet(&mut stream, 0, &[0x0e]).await;
-    let (_, payload) = read_packet(&mut stream).await;
-    assert_eq!(payload[0], 0x00, "COM_PING should still be OK");
+    write_packet(&mut stream, 0, b"\x01").await;
+    server.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -514,6 +508,35 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for QueryShim {
             }
         }
     }
+
+    async fn on_process_info<'a>(
+        &'a mut self,
+        results: QueryResultWriter<'a, W>,
+    ) -> io::Result<()> {
+        let columns = [Column {
+            column: "Id".to_owned(),
+            coltype: ColumnType::MYSQL_TYPE_LONG,
+            ..Default::default()
+        }];
+        let mut rows = results.start(&columns).await?;
+        rows.write_row([0x01020304u32]).await?;
+        rows.finish().await
+    }
+
+    async fn on_process_kill<'a>(
+        &'a mut self,
+        id: u32,
+        writer: ProcessKillWriter<'a, W>,
+    ) -> io::Result<()> {
+        if id == 0x01020304 {
+            writer.ok().await
+        } else {
+            let message = format!("Unknown thread id: {id}");
+            writer
+                .error(ErrorKind::ER_NO_SUCH_THREAD, message.as_bytes())
+                .await
+        }
+    }
 }
 
 async fn start_query_shim() -> (u16, Arc<Mutex<Option<CapabilityFlags>>>) {
@@ -571,12 +594,12 @@ async fn query_result_writer_exposes_client_capabilities() {
     );
 }
 
-const FIELD_LIST_BASE_CAPS: u32 =
+const COMMAND_TEST_BASE_CAPS: u32 =
     CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
 const FIELD_LIST_EOF: &[u8] = &[0xfe, 0, 0, 0, 0];
 const FIELD_LIST_OK: &[u8] = &[0xfe, 0, 0, 0, 0, 0, 0];
 
-async fn connect_field_list_client<B>(
+async fn connect_duplex_client<B>(
     shim: B,
     capabilities: u32,
 ) -> (DuplexStream, tokio::task::JoinHandle<io::Result<()>>)
@@ -588,7 +611,7 @@ where
     let server = tokio::spawn(AsyncMysqlIntermediary::run_on(shim, read, write));
     let _greeting = read_packet(&mut client).await;
     let first = handshake_response_with(
-        FIELD_LIST_BASE_CAPS | capabilities,
+        COMMAND_TEST_BASE_CAPS | capabilities,
         "u",
         "mysql_native_password",
         &[0x42; 20],
@@ -624,7 +647,7 @@ fn assert_field_list_column(
 async fn field_list_sends_columns_and_negotiated_terminator() {
     for (cap, terminator) in [(0, FIELD_LIST_EOF), (CLIENT_DEPRECATE_EOF, FIELD_LIST_OK)] {
         let calls = FieldListCalls::default();
-        let (mut stream, server) = connect_field_list_client(
+        let (mut stream, server) = connect_duplex_client(
             QueryShim {
                 caps: Arc::default(),
                 field_list_calls: Arc::clone(&calls),
@@ -677,7 +700,7 @@ async fn field_list_default_hook_preserves_legacy_reply() {
         CLIENT_SESSION_TRACK,
         CLIENT_DEPRECATE_EOF | CLIENT_SESSION_TRACK,
     ] {
-        let (mut stream, server) = connect_field_list_client(
+        let (mut stream, server) = connect_duplex_client(
             Shim {
                 calls: Arc::default(),
             },
@@ -716,7 +739,7 @@ async fn field_list_rejects_missing_table_terminator() {
 
 async fn assert_field_list_rejected(payload: &[u8]) {
     let calls = FieldListCalls::default();
-    let (mut stream, server) = connect_field_list_client(
+    let (mut stream, server) = connect_duplex_client(
         QueryShim {
             caps: Arc::default(),
             field_list_calls: Arc::clone(&calls),
@@ -725,20 +748,162 @@ async fn assert_field_list_rejected(payload: &[u8]) {
     )
     .await;
 
-    write_packet(&mut stream, 0, payload).await;
-    let (seq, err) = read_packet(&mut stream).await;
-    assert_eq!(
-        (seq, err.as_slice()),
-        (1, b"\xff\x17\x04#08S01Unknown command".as_slice())
-    );
-
-    write_packet(&mut stream, 0, b"\x0e").await;
-    let (seq, ok) = read_packet(&mut stream).await;
-    assert_eq!((seq, ok.as_slice()), (1, &[0; 7][..]));
-
+    assert_unknown_command_then_ping(&mut stream, payload).await;
     write_packet(&mut stream, 0, b"\x01").await;
     server.await.unwrap().unwrap();
     assert!(calls.lock().unwrap().is_empty());
+}
+
+async fn assert_unknown_command_then_ping(stream: &mut DuplexStream, command: &[u8]) {
+    write_packet(stream, 0, command).await;
+    assert_error_then_ping(stream, 1).await;
+}
+
+async fn assert_error_then_ping(stream: &mut DuplexStream, error_seq: u8) {
+    write_packet(stream, 0, b"\x0e").await;
+    let (seq, err) = read_packet(stream).await;
+    assert_eq!(
+        (seq, err.as_slice()),
+        (error_seq, b"\xff\x17\x04#08S01Unknown command".as_slice())
+    );
+    let (seq, ok) = read_packet(stream).await;
+    assert_eq!((seq, ok.as_slice()), (1, &[0; 7][..]));
+}
+
+#[tokio::test]
+async fn unknown_statement_commands_return_1047_and_keep_connection_open() {
+    let (mut stream, server) = connect_duplex_client(
+        Shim {
+            calls: Arc::default(),
+        },
+        0,
+    )
+    .await;
+    // COM_STMT_EXECUTE for statement 2, with flags 0 and iteration count 1.
+    assert_unknown_command_then_ping(&mut stream, b"\x17\x02\0\0\0\0\x01\0\0\0").await;
+    // COM_STMT_SEND_LONG_DATA for statement 2, parameter 0.
+    assert_unknown_command_then_ping(&mut stream, b"\x18\x02\0\0\0\0\0value").await;
+    write_packet(&mut stream, 0, b"\x01").await;
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn long_data_for_known_statement_returns_1047_and_keeps_connection_open() {
+    let (mut stream, server) = connect_duplex_client(
+        Shim {
+            calls: Arc::default(),
+        },
+        0,
+    )
+    .await;
+    write_packet(&mut stream, 0, b"\x16SELECT 1").await;
+    let (seq, prepared) = read_packet(&mut stream).await;
+    assert_eq!(seq, 1);
+    assert_eq!(&prepared[..5], b"\0\x01\0\0\0");
+
+    assert_unknown_command_then_ping(&mut stream, b"\x18\x01\0\0\0\0\0value").await;
+    write_packet(&mut stream, 0, b"\x01").await;
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn full_long_data_waits_for_empty_continuation() {
+    let (mut stream, server) = connect_duplex_client(
+        Shim {
+            calls: Arc::default(),
+        },
+        0,
+    )
+    .await;
+    let mut payload = vec![0; U24_MAX];
+    payload[..7].copy_from_slice(b"\x18\x01\0\0\0\0\0");
+    write_packet(&mut stream, 254, &payload).await;
+
+    // Give the server a chance to consume the full chunk before sending its terminator.
+    let early_reply =
+        tokio::time::timeout(std::time::Duration::from_millis(50), stream.read_u8()).await;
+    assert!(
+        early_reply.is_err(),
+        "unexpected early reply: {early_reply:?}"
+    );
+
+    write_packet(&mut stream, 255, b"").await;
+    assert_error_then_ping(&mut stream, 0).await;
+    write_packet(&mut stream, 0, b"\x01").await;
+    let mut remaining = Vec::new();
+    stream.read_to_end(&mut remaining).await.unwrap();
+    assert!(remaining.is_empty());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn default_process_hooks_return_1047_and_keep_connection_open() {
+    let (mut stream, server) = connect_duplex_client(
+        Shim {
+            calls: Arc::default(),
+        },
+        0,
+    )
+    .await;
+    assert_unknown_command_then_ping(&mut stream, b"\x0a").await;
+    assert_unknown_command_then_ping(&mut stream, b"\x0c\x04\x03\x02\x01").await;
+    write_packet(&mut stream, 0, b"\x01").await;
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn process_hooks_dispatch_and_send_responses() {
+    let (mut stream, server) = connect_duplex_client(
+        QueryShim {
+            caps: Arc::default(),
+            field_list_calls: Arc::default(),
+        },
+        0,
+    )
+    .await;
+
+    write_packet(&mut stream, 0, b"\x0a").await;
+    assert_eq!(read_packet(&mut stream).await, (1, vec![1]));
+    let (seq, column) = read_packet(&mut stream).await;
+    assert_eq!(seq, 2);
+    let mut metadata = column.as_slice();
+    for expected in [b"def".as_slice(), b"", b"", b"", b"Id", b""] {
+        let (len, rest) = metadata.split_first().unwrap();
+        let (value, rest) = rest.split_at(usize::from(*len));
+        assert_eq!(value, expected);
+        metadata = rest;
+    }
+    assert_eq!(metadata.len(), 13);
+    assert_eq!(metadata[7], ColumnType::MYSQL_TYPE_LONG as u8);
+    assert_eq!(read_packet(&mut stream).await, (3, FIELD_LIST_EOF.to_vec()));
+    assert_eq!(
+        read_packet(&mut stream).await,
+        (4, b"\x0816909060".to_vec())
+    );
+    assert_eq!(read_packet(&mut stream).await, (5, FIELD_LIST_EOF.to_vec()));
+
+    write_packet(&mut stream, 0, b"\x0c\x04\x03\x02\x01").await;
+    assert_eq!(read_packet(&mut stream).await, (1, vec![0; 7]));
+    write_packet(&mut stream, 0, b"\x0c\x07\0\0\0").await;
+    assert_eq!(
+        read_packet(&mut stream).await,
+        (1, b"\xff\x46\x04#HY000Unknown thread id: 7".to_vec())
+    );
+
+    assert_unknown_command_then_ping(&mut stream, b"\x0a\0").await;
+    write_packet(&mut stream, 255, b"\x0c").await;
+    assert_error_then_ping(&mut stream, 0).await;
+
+    for malformed in [
+        b"\x0c".as_slice(),
+        b"\x0c\x04\x03\x02",
+        b"\x0c\x04\x03\x02\x01\0",
+    ] {
+        assert_unknown_command_then_ping(&mut stream, malformed).await;
+    }
+
+    write_packet(&mut stream, 0, b"\x01").await;
+    server.await.unwrap().unwrap();
 }
 
 /// Writes one OK, flushes it with `flush_pending_more`, then waits for the test

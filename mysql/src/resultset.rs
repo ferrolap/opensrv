@@ -49,6 +49,28 @@ impl<'a, W: 'a + AsyncWrite + Unpin> InitWriter<'a, W> {
     }
 }
 
+/// Sends the response to a client `COM_PROCESS_KILL` command.
+#[must_use]
+pub struct ProcessKillWriter<'a, W> {
+    pub(crate) client_capabilities: CapabilityFlags,
+    pub(crate) writer: &'a mut PacketWriter<W>,
+}
+
+impl<W: AsyncWrite + Unpin> ProcessKillWriter<'_, W> {
+    /// Send an OK packet.
+    pub async fn ok(self) -> io::Result<()> {
+        writers::write_ok_packet(self.writer, self.client_capabilities, OkResponse::default()).await
+    }
+
+    /// Send an ERR packet.
+    pub async fn error<E>(self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    where
+        E: Borrow<[u8]> + ?Sized,
+    {
+        writers::write_err(kind, msg.borrow(), self.writer).await
+    }
+}
+
 /// Convenience type for responding to a client `COM_FIELD_LIST` command.
 #[must_use]
 pub struct ListFieldsWriter<'a, W> {

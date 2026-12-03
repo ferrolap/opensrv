@@ -128,7 +128,8 @@ pub struct OkResponse {
 pub use crate::errorcodes::ErrorKind;
 pub use crate::params::{ParamParser, ParamValue, Params};
 pub use crate::resultset::{
-    InitWriter, ListFieldsWriter, QueryResultWriter, RowWriter, StatementMetaWriter,
+    InitWriter, ListFieldsWriter, ProcessKillWriter, QueryResultWriter, RowWriter,
+    StatementMetaWriter,
 };
 pub use crate::value::{decode::to_naive_datetime, ToMysqlValue, Value, ValueInner};
 use crate::{commands::ClientHandshake, packet_reader::PacketReader, packet_writer::PacketWriter};
@@ -255,6 +256,42 @@ pub trait AsyncMysqlShim<W: Send> {
         writer.finish_with_ok().await?;
         Ok(())
     }
+
+    /// Called when the client requests a process list with `COM_PROCESS_INFO`.
+    ///
+    /// An override must send a response using the provided [`QueryResultWriter`].
+    /// A successful response has the same columns as `SHOW PROCESSLIST`.
+    /// The default sends `ER_UNKNOWN_COM_ERROR`.
+    async fn on_process_info<'a>(
+        &'a mut self,
+        results: QueryResultWriter<'a, W>,
+    ) -> Result<(), Self::Error>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        results
+            .error(ErrorKind::ER_UNKNOWN_COM_ERROR, b"Unknown command")
+            .await?;
+        Ok(())
+    }
+
+    /// Called when the client requests that a connection be killed with `COM_PROCESS_KILL`.
+    ///
+    /// An override must send an OK or ERR packet using the provided [`ProcessKillWriter`].
+    /// The default sends `ER_UNKNOWN_COM_ERROR`.
+    async fn on_process_kill<'a>(
+        &'a mut self,
+        _id: u32,
+        writer: ProcessKillWriter<'a, W>,
+    ) -> Result<(), Self::Error>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        writer
+            .error(ErrorKind::ER_UNKNOWN_COM_ERROR, b"Unknown command")
+            .await?;
+        Ok(())
+    }
 }
 
 /// Callback invoked when the client is known to be gone while
@@ -316,7 +353,6 @@ pub struct IntermediaryOptions {
 
 #[derive(Default)]
 struct StatementData {
-    long_data: HashMap<u16, Vec<u8>>,
     bound_types: Vec<(myc::constants::ColumnType, bool)>,
     params: u16,
 }
@@ -527,7 +563,7 @@ where
             })?
             .1;
 
-        writer.set_seq(seq + 1);
+        writer.set_seq(seq.wrapping_add(1));
 
         #[cfg(not(feature = "tls"))]
         if handshake.capabilities.contains(CapabilityFlags::CLIENT_SSL) {
@@ -590,7 +626,7 @@ where
                 })?
                 .1;
 
-            self.writer.set_seq(seq + 1);
+            self.writer.set_seq(seq.wrapping_add(1));
         }
 
         let scramble = self.shim.salt();
@@ -631,7 +667,7 @@ where
                 if !auth_plugin_expect.is_empty() && client_plugin != auth_plugin_expect.as_bytes()
                 {
                     auth_response.clear();
-                    self.writer.set_seq(seq + 1);
+                    self.writer.set_seq(seq.wrapping_add(1));
                     self.writer.write_all(&[0xfe])?;
                     self.writer.write_all(auth_plugin_expect.as_bytes())?;
                     self.writer.write_all(&[0x00])?;
@@ -655,7 +691,7 @@ where
                     }
                 }
 
-                self.writer.set_seq(seq + 1);
+                self.writer.set_seq(seq.wrapping_add(1));
 
                 if !self
                     .shim
@@ -781,12 +817,21 @@ where
         result.map(|()| fired)
     }
 
+    async fn write_unknown_command(&mut self) -> io::Result<()> {
+        writers::write_err(
+            ErrorKind::ER_UNKNOWN_COM_ERROR,
+            b"Unknown command",
+            &mut self.writer,
+        )
+        .await
+    }
+
     async fn run(mut self) -> Result<(), B::Error> {
         use crate::commands::Command;
 
         let mut stmts: HashMap<u32, _> = HashMap::new();
         while let Some((seq, packet)) = self.reader.next_async().await? {
-            self.writer.set_seq(seq + 1);
+            self.writer.set_seq(seq.wrapping_add(1));
             let res = commands::parse(&packet);
             match res {
                 Ok(cmd) => {
@@ -883,13 +928,7 @@ where
                                 .await?;
                         }
                         Command::Execute { stmt, params } => {
-                            let state = stmts.get_mut(&stmt).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("asked to execute unknown statement {stmt}"),
-                                )
-                            })?;
-                            {
+                            if let Some(state) = stmts.get_mut(&stmt) {
                                 let params = params::ParamParser::new(params, state);
                                 let w = QueryResultWriter::new(
                                     &mut self.writer,
@@ -897,24 +936,27 @@ where
                                     self.client_capabilities,
                                 );
                                 self.shim.on_execute(stmt, params, w).await?;
+                            } else {
+                                self.write_unknown_command().await?;
                             }
-                            state.long_data.clear();
                         }
-                        Command::SendLongData { stmt, param, data } => {
-                            stmts
-                                .get_mut(&stmt)
-                                .ok_or_else(|| {
-                                    io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!(
-                                            "got long data packet for unknown statement {stmt}"
-                                        ),
-                                    )
-                                })?
-                                .long_data
-                                .entry(param)
-                                .or_insert_with(Vec::new)
-                                .extend(data);
+                        Command::SendLongData => {
+                            self.write_unknown_command().await?;
+                        }
+                        Command::ProcessInfo => {
+                            let writer = QueryResultWriter::new(
+                                &mut self.writer,
+                                false,
+                                self.client_capabilities,
+                            );
+                            self.shim.on_process_info(writer).await?;
+                        }
+                        Command::ProcessKill(id) => {
+                            let writer = ProcessKillWriter {
+                                client_capabilities: self.client_capabilities,
+                                writer: &mut self.writer,
+                            };
+                            self.shim.on_process_kill(id, writer).await?;
                         }
                         Command::Close(stmt) => {
                             self.shim.on_close(stmt).await;
@@ -957,17 +999,7 @@ where
                     self.writer.flush_all().await?;
                 }
                 Err(_) => {
-                    // if parser err, we need also stay the conn,
-                    // because we can not support all command.
-                    //
-                    // Ferrolap fork: report malformed and unsupported commands
-                    // with ER_UNKNOWN_COM_ERROR (1047 / 08S01).
-                    writers::write_err(
-                        ErrorKind::ER_UNKNOWN_COM_ERROR,
-                        b"Unknown command",
-                        &mut self.writer,
-                    )
-                    .await?;
+                    self.write_unknown_command().await?;
                     self.writer.flush_all().await?;
                 }
             }
